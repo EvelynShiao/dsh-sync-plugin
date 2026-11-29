@@ -4266,7 +4266,7 @@ module.exports = {
            在 C 形态下从不触发，每轮白跑 git 层（手机 fetch+reset+add ≈ 13s）。
            诚实边界与原极速短路一致：另一端推了新内容而本机会话恰好没变 → 本轮跳过、
            晚一轮对齐（上传语义=以本机为准，钦定 9.26）；下载不受影响。 */
-        const sessionsLaneAllHit = async (root) => {
+        const sessionsLaneAllHit = async (root, cloudRoot) => {
           try {
             const book = state.sessionsLaneBook
             if (!book || typeof book !== 'object') return false
@@ -4282,6 +4282,15 @@ module.exports = {
                 if (!stUp) continue   // 无 .zstd 的目录（异常/子代理残留）不参与判定
                 const eUp = book[m.folderKey + '/' + s.name]
                 if (!eUp || Number(eUp.size) !== stUp.size || Number(eUp.mtimeMs) !== stUp.mtimeMs) return false
+                /* [fix 2026-11-29 组级短路也必须与云端正文对账] 旧实现只比本机指纹 →
+                   云端被「删仓重建」清空/被截断后账本仍全命中 → 整组跳过、git 层不跑，
+                   云端永久停在旧内容（11-29 实证：5 个会话 live 883/611/1295/918/1180 行
+                   vs 云端 212/144/382/508/784；另一端「下载完成但无新内容」）。
+                   现要求云端 jsonl 字节数 == 账本 cloudSize；cloudSize 缺失（旧账本）
+                   或对不上 → 不短路，走全流程重算（本机为准覆盖）。 */
+                const cloudJsonlUp = join(cloudRoot, 'ws', m.folderKey, s.name, 'session.v4.jsonl')
+                const cloudStUp = await fsP.stat(cloudJsonlUp).catch(() => null)
+                if (!cloudStUp || eUp.cloudSize === undefined || Number(eUp.cloudSize) !== cloudStUp.size) return false
                 any = true
               }
             }
@@ -4330,7 +4339,7 @@ module.exports = {
             try {
               if (group.name === 'sessions') {
                 /* [差量化 §A] 账本全命中 → sessions 组视为一致（C 形态极速短路的正确口径） */
-                if (await sessionsLaneAllHit(src.from)) continue
+                if (await sessionsLaneAllHit(src.from, target)) continue
                 const sigA = await sessionsSignatureForUpload(src.from)
                 const sigB = await sessionsSignatureForUpload(target)
                 if (sigA !== sigB) { allUnchanged = false; break }
@@ -4495,9 +4504,18 @@ module.exports = {
                     const bookU = (state.sessionsLaneBook && typeof state.sessionsLaneBook === 'object') ? state.sessionsLaneBook[bookKeyU] : null
                     if (stZc && bookU && Number(bookU.size) === stZc.size && Number(bookU.mtimeMs) === stZc.mtimeMs) {
                       const cloudJsonlU = join(wsTarget, s.name, 'session.v4.jsonl')
-                      if (await fsP.access(cloudJsonlU).then(() => true).catch(() => false)) {
+                      /* [fix 2026-11-29 单会话短路同样必须与云端对账] 旧实现只判「云端文件存在」，
+                         云端内容被清空/截断也照样短路（同 A2 的病灶）。改为比对云端 jsonl
+                         字节数与账本 cloudSize；对不上就落到下方现流程按本机为准重写。 */
+                      const cloudStU = await fsP.stat(cloudJsonlU).catch(() => null)
+                      if (cloudStU && bookU.cloudSize !== undefined && Number(bookU.cloudSize) === cloudStU.size) {
                         uploadedIds.add(s.name)
                         continue
+                      }
+                      /* 只在「账本有 cloudSize 但对不上 / 云端文件消失」时告警；旧账本无 cloudSize
+                         属一次性迁移（下方重算后自动回填），不刷屏。 */
+                      if (bookU.cloudSize !== undefined) {
+                        try { ctx.logger?.warn?.('[dsh-sync] 账本与云端不符，强制重同步 ' + s.name + ': 云端字节=' + (cloudStU ? cloudStU.size : 'missing') + ' 账本=' + bookU.cloudSize) } catch {}
                       }
                     }
                     const lines = sessionsJsonl.sessionZstdLines(join(sPath, zst))
@@ -4534,7 +4552,10 @@ module.exports = {
                        落盘时机=push 成功后的 saveState（4406），push 失败账本不落盘。 */
                     if (stZc) {
                       if (!state.sessionsLaneBook || typeof state.sessionsLaneBook !== 'object') state.sessionsLaneBook = {}
-                      state.sessionsLaneBook[bookKeyU] = { size: stZc.size, mtimeMs: stZc.mtimeMs, cloudSha1: sha1, at: Date.now() }
+                      /* [fix 2026-11-29] 同时记云端 jsonl 字节数：短路必须拿它对账，
+                         只记本地指纹会让「云端被外部清空/截断」永远检测不到。 */
+                      const cloudStBook = await fsP.stat(cloudJsonlJ).catch(() => null)
+                      state.sessionsLaneBook[bookKeyU] = { size: stZc.size, mtimeMs: stZc.mtimeMs, cloudSha1: sha1, cloudSize: cloudStBook ? cloudStBook.size : jsonlBytes, at: Date.now() }
                     }
                     uploadedIds.add(s.name)
                   } catch (e) { try { ctx.logger?.warn?.('[dsh-sync] 会话 JSONL 上传失败 ' + s.name + ': ' + String((e && e.message) || e).slice(0, 120)) } catch {} }
