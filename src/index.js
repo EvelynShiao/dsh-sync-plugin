@@ -536,6 +536,12 @@ try { sqliteJsonl = require('./sqlite-jsonl') } catch {}
 /* [exp.3] 会话 JSONL 车道模块（RFC8878 帧解析导出 / 单帧重建自证） */
 let sessionsJsonl = null
 try { sessionsJsonl = require('./sessions-jsonl') } catch {}
+/* [fix 2026-11-29 CRLF 归一] 云端 jsonl 一律按 LF 口径切行：Windows 宿主写出的会话帧
+   行尾带 \r，若云端/本机两侧口径不一致，逐行比对与 sha1 会永久失配（下载被判「云端不同」后
+   被防回滚守卫拦住 = 用户看到的「下载完成但没有新内容」）。 */
+function jsonlLinesOf(text) {
+  return String(text == null ? '' : text).split('\n').filter(Boolean).map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
+}
 function sha1HexBuf(buf) { return createHash('sha1').update(buf).digest('hex') }
 
 // ── Git CLI (token stays out of .git/config — authed URL per command) ──
@@ -3109,7 +3115,7 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
     let remoteBuf = null
     try { remoteBuf = await gitShowBuf(binary, `FETCH_HEAD:${shadowRel}/session.v4.jsonl`, repoDir) } catch { remoteBuf = null }
     if (remoteBuf === null) { skipped++; continue }
-    const cloudLines = remoteBuf.toString('utf8').split('\n').filter(Boolean)
+    const cloudLines = jsonlLinesOf(remoteBuf.toString('utf8'))
     if (!cloudLines.length) { skipped++; continue }
     /* [exp.5] 首行 cwd 归一成本机工作区路径（前缀比对与重建都用归一后的行） */
     try {
@@ -4535,7 +4541,7 @@ module.exports = {
                     let curSha1 = null
                     try {
                       const curText = await fsP.readFile(cloudJsonlJ, 'utf8')
-                      curSha1 = sessionsJsonl.sha1Of(curText.split('\n').filter(Boolean))
+                      curSha1 = sessionsJsonl.sha1Of(jsonlLinesOf(curText))
                     } catch {}
                     if (curSha1 !== sha1) {
                       await fsP.mkdir(cloudSessJ, { recursive: true })
@@ -5188,7 +5194,7 @@ module.exports = {
                   if (cp.zstName === '::jsonl::') {
                     let mxJ = 0
                     try {
-                      for (const lineJ of (await fsP.readFile(join(cp.sessionDir, 'session.v4.jsonl'), 'utf8')).split('\n')) {
+                      for (const lineJ of jsonlLinesOf(await fsP.readFile(join(cp.sessionDir, 'session.v4.jsonl'), 'utf8'))) {
                         if (!lineJ.trim()) continue
                         try { const evJ = JSON.parse(lineJ); if (typeof evJ.time === 'number' && evJ.time > mxJ) mxJ = evJ.time } catch {}
                       }
@@ -5225,7 +5231,7 @@ module.exports = {
                     continue
                   }
                   let cloudLines = []
-                  try { cloudLines = (await fsP.readFile(join(best.sessionDir, 'session.v4.jsonl'), 'utf8')).split('\n').filter(Boolean) } catch {}
+                  try { cloudLines = jsonlLinesOf(await fsP.readFile(join(best.sessionDir, 'session.v4.jsonl'), 'utf8')) } catch {}
                   if (!cloudLines.length) { applied.push(src.to + ' -> SKIP ' + sid + ' (jsonl 空：' + best.dirName + ')'); continue }
                   try {
                     const headObj = JSON.parse(cloudLines[0])

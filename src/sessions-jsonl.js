@@ -80,12 +80,20 @@ function scanFrames(buf) {
   return frames
 }
 
-/* 解多帧 .zstd → 确定序文本（帧序×行序展平重组；不依赖各帧尾部换行习惯） */
+/* 解多帧 .zstd → 确定序文本（帧序×行序展平重组；不依赖各帧尾部换行习惯）
+ * [fix 2026-11-29] 走 textLines 统一剥行尾 \r，保证 sha1/逐行比对/重建全链路 LF 口径。 */
 function sessionZstdToText(buf) {
-  return scanFrames(buf).flatMap(t => t.split('\n').filter(Boolean)).join('\n')
+  return scanFrames(buf).flatMap(t => textLines(t)).join('\n')
 }
 
-function textLines(text) { return text.split('\n').filter(Boolean) }
+/* [fix 2026-11-29 CRLF 归一] Windows 宿主写会话帧时行尾带 \r（实测本机 90/94 会话如此），
+ * 手机端/Linux 写的是纯 \n。若不在解帧出口剥掉：
+ *   ①上传 sha1 与云端永远不同 → 无谓覆盖；②下载逐行比对永远失配 →
+ *   被误判「云端不同/分叉」，防回滚守卫再一拦就变成「下载完成但无变化」。
+ * 行尾 \r 不参与 JSON 语义，统一在 textLines 出口剥掉，让全链路（sha1/逐行比对/
+ * 重建 .zstd）都跑在 LF 口径上。 */
+function stripTrailingCR(l) { return l.endsWith('\r') ? l.slice(0, -1) : l }
+function textLines(text) { return text.split('\n').filter(Boolean).map(stripTrailingCR) }
 
 function sha1Of(lines) { return createHash('sha1').update(lines.join('\n')).digest('hex') }
 
