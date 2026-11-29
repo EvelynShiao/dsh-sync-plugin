@@ -151,6 +151,16 @@ const DEFAULT_SYNC_SETTINGS = {
      7d0b4f8 两次毁容，手机 9.45 下载因此拉不到——转正只换了分支名没换默认值的学费）。 */
   sqliteJsonlLane: true,
   sessionsJsonlLane: true,
+  /* [2026-11-29 事故修复] 防回滚保护从「面板里的临时复选框」升级为持久设置。
+     事故：11-29 15:30 一次 body.force=true 的下载，把 8 个本机领先云端的会话
+     整份覆盖成云端旧版（seq 断口）+ 删掉 1 个本机独有会话。根因两层：
+       ① rollbackGuard 只是 client 的 useState(true)，refresh 不回填、PUT 不接收、
+          也不落盘 —— 页面一刷新就回默认，用户勾没勾根本无从保证；
+       ② 服务端 `if (!force && liveMaxSeq > cloudMaxSeq)` —— force 一票否决整条
+          防回滚守卫，勾选状态再怎么对也没用。
+     现在：本键持久化（默认 true=守卫生效）；force 单独不再能绕过守卫，
+     只有「force 且本键显式为 false」才允许云端旧版覆盖本机。 */
+  rollbackGuard: true,
 }
 
 const STRATEGY_VALUES = ['standalone', 'merge']
@@ -196,6 +206,10 @@ function syncSettingsSchema(S) {
     // [2026-11-19] 保持无 default：settings 文档重建键丢失 → 运行时 undefined →
     // `!== false` 全部放行 = 删除同步照开，与用户钦定的镜像语义同向，不会翻车反向。
     sessionsDeleteSync: S.boolean(),
+    // [2026-11-29 事故修复] 防回滚保护：true（默认）=本机 seq 领先云端的会话绝不被
+    // 云端旧版覆盖；false = 允许回滚（下载可把会话倒回云端版本，仍需 force + 确认）。
+    // 显式 default 是为了宿主重建 settings 文档时键不丢（丢了就回落 true，安全方向）。
+    rollbackGuard: S.boolean().default(true),
     uploadOverwrite: S.boolean(),
     snapshotSkills: S.boolean(),
     snapshotAuto: S.boolean(),
@@ -281,10 +295,26 @@ async function ensureConfig(retries = 40) {
 // cordis 在插件加载期就把 module.exports.Config 读走固化了（那一刻是 null —— 竞态），
 // 之后即使 ensureConfig 把 Config 建好，ctx.settings.update 用的仍是它手里的 null，
 // 于是抛 Cannot use 'in' operator to search for 'toJSON' in null，设置只进内存。
-// 这里直接把生效值写回 profiles/web/cordis.patch.yml —— 与 settings 服务写的是同一个文件。
+// 这里直接把生效值写回 <当前 profile>/cordis.patch.yml —— 与 settings 服务写的是同一个文件。
+// [2026-11-29 事故修复] 原实现硬编码 profiles/web：desktop profile 运行时会话里保存设置，
+// 回退路径把值写进了 web 的 patch.yml，本 profile 读不到 → 用户「关了开关但下次还是开着」。
+function activeProfileDir() {
+  try {
+    if (process.env.DSH_PROFILE_DIR) return process.env.DSH_PROFILE_DIR
+  } catch {}
+  const name = (() => { try { return process.env.DSH_PROFILE || '' } catch { return '' } })()
+  const candidates = []
+  if (name) candidates.push(join(dshHome(), 'profiles', name))
+  candidates.push(join(dshHome(), 'profiles', 'web'))
+  const fsx = require('node:fs')
+  for (const c of candidates) {
+    try { if (fsx.existsSync(join(c, 'cordis.patch.yml')) || fsx.existsSync(c)) return c } catch {}
+  }
+  return candidates[candidates.length - 1]
+}
 function writeProfileFileSync(effIn, clearToken) {
   const fsx = require('node:fs')
-  const cpPath = join(dshHome(), 'profiles', 'web', 'cordis.patch.yml')
+  const cpPath = join(activeProfileDir(), 'cordis.patch.yml')
   let raw
   try { raw = fsx.readFileSync(cpPath, "utf8") }
   catch (e) { throw new Error('读不到 cordis.patch.yml: ' + String((e && e.message) || e)) }
@@ -347,7 +377,7 @@ function writeProfileFileSync(effIn, clearToken) {
   }
   const eff = effIn
   const vals = {}
-  for (const k of ['repoUrl','branch','downloadWorkspacePath','gitBinary','conflictMode','token','skillsStrategy','sessionsStrategy','settingsStrategy','pluginsStrategy','knowledgeStrategy','memoryStrategy','sessionsParts','sessionsDeleteSync','maxUploadFileMB','repoGcThresholdMB','gcOrphanRatio','gcOrphanMinPackMB','rebuildAutoEnabled','rebuildEveryUploads','sqliteJsonlLane','sessionsJsonlLane']) vals[k] = eff[k]
+  for (const k of ['repoUrl','branch','downloadWorkspacePath','gitBinary','conflictMode','token','skillsStrategy','sessionsStrategy','settingsStrategy','pluginsStrategy','knowledgeStrategy','memoryStrategy','sessionsParts','sessionsDeleteSync','rollbackGuard','maxUploadFileMB','repoGcThresholdMB','gcOrphanRatio','gcOrphanMinPackMB','rebuildAutoEnabled','rebuildEveryUploads','sqliteJsonlLane','sessionsJsonlLane']) vals[k] = eff[k]
   for (const k of ['autoSync','syncOnStartup','syncSkills','syncSessions','syncSettings','syncPlugins','syncKnowledge','syncMemory','snapshotSkills','snapshotAuto']) vals[k] = eff[k]
   for (const k of ['intervalMinutes','snapshotLocalKeep']) vals[k] = eff[k]
   if (keptToken && !vals.token) vals.token = keptToken
@@ -4087,6 +4117,8 @@ module.exports = {
     SESSION_PART_PREFIX, SESSION_PART_MAX, partFileName,
     // apiproxy（导出供测试：mock fetch 驱动 wire 形态回归）
     apiproxy, apiproxyCall, apiproxyLegacy, mintCookie,
+    // profile 持久化（导出供测试：writeProfileFileSync、activeProfileDir）
+    writeProfileFileSync, activeProfileDir,
     __setConnection(svc) { connectionSvcRef = svc }, __resetApiproxyCache() { authedUrlCache = null; cookieCache = null },
     syncSettingsSchema, Config, parseLegacySettingsYaml, __seedLegacyYaml },
 
@@ -4739,6 +4771,14 @@ module.exports = {
 
     // ── 下载：云 → 本地（单向，覆盖本地） ──
     const runDownload = async (eff, { force = false } = {}) => {
+      /* [2026-11-29 事故修复] 「能不能回滚」只由持久化设置 rollbackGuard 决定，
+         客户端 body.force 说了不算。事故形态：客户端临时复选框没落盘 + force 一票
+         否决守卫 → 本机领先云端的会话被云端旧版整份覆盖（seq 断口不可逆）。
+         现在 force 只负责「整份镜像」的可见语义（删本机独有会话），不再碰 seq 守卫。 */
+      const allowRollback = eff.rollbackGuard === false
+      if (force && !allowRollback) {
+        try { ctx.logger?.warn?.('[dsh-sync] 收到 force 下载，但防回滚保护开启（rollbackGuard=true）：本机领先云端的会话仍不会被覆盖') } catch {}
+      }
       // [fix-4] 残留 index.lock 自检：上次上传被强杀时 git 会留下锁，
       // 不处理的话后面 reset --hard 必失败——而老代码把那句失败吞了，
       // 于是出现「下载完成」但仓库没更新的假成功。
@@ -5268,7 +5308,7 @@ module.exports = {
                     const liveMaxSeq = liveSeqs.length ? Math.max(...liveSeqs) : -1
                     const cloudSeqs = cloudLines.map(l => { try { return JSON.parse(l).seq } catch { return null } }).filter(x => typeof x === 'number')
                     const cloudMaxSeq = cloudSeqs.length ? Math.max(...cloudSeqs) : -1
-                    if (!force && liveMaxSeq > cloudMaxSeq) {
+                    if (!allowRollback && liveMaxSeq > cloudMaxSeq) {
                       applied.push(src.to + ' -> SKIP ' + sid + ' (防回滚: 本机 seq ' + liveMaxSeq + ' > 云端 ' + cloudMaxSeq + ' [' + liveChk.source + ']，云端旧版不落地)')
                       syncLogLine('防回滚跳过: ' + sid + ' liveSeq=' + liveMaxSeq + ' cloudSeq=' + cloudMaxSeq + ' src=' + liveChk.source)
                       cwsSessionIds.push(sid)
@@ -5337,7 +5377,7 @@ module.exports = {
                     const cs = cLines.map(l => { try { return JSON.parse(l).seq } catch { return null } }).filter(x => typeof x === 'number')
                     candMaxSeq = cs.length ? Math.max(...cs) : -1
                   } catch {}
-                  if (!force && liveMaxSeq2 > candMaxSeq && candMaxSeq >= 0) {
+                  if (!allowRollback && liveMaxSeq2 > candMaxSeq && candMaxSeq >= 0) {
                     applied.push(src.to + ' -> SKIP ' + sid + ' (防回滚: 本机 seq ' + liveMaxSeq2 + ' > 云端 ' + candMaxSeq + ' [' + liveChk2.source + '])')
                     syncLogLine('防回滚跳过(raw): ' + sid + ' liveSeq=' + liveMaxSeq2 + ' candSeq=' + candMaxSeq)
                     cwsSessionIds.push(sid)
@@ -5562,8 +5602,8 @@ module.exports = {
       try { ctx.logger?.info?.('dsh-sync: download done, sessions refresh dispatched') } catch {}
       state.lastSyncAt = new Date().toISOString()
       await saveState()
-      syncLogLine(`下载完成${force ? '(强制覆盖)' : ''}: applied=${applied.length} skipped=${skipped.length} 总耗时${((Date.now() - tDl0) / 1000).toFixed(1)}s`)
-      return { downloaded: true, forced: force, applied, skipped, notes }
+      syncLogLine(`下载完成${allowRollback ? '(回滚已允许)' : (force ? '(强制覆盖·防回滚仍生效)' : '')}: applied=${applied.length} skipped=${skipped.length} 总耗时${((Date.now() - tDl0) / 1000).toFixed(1)}s`)
+      return { downloaded: true, forced: force, allowRollback, applied, skipped, notes }
     }
     // ── Agent-run jobs (action buttons → apiproxy 主对话级 session) ──
     // conflictRunJobs: 冲突 PR 解决；alignRunJobs: AI 智能对齐（语义合并双方改动）
@@ -5748,6 +5788,7 @@ module.exports = {
               syncMemory: eff.syncMemory, syncKnowledge: eff.syncKnowledge,
               sessionsParts: eff.sessionsParts !== false,   // [2026-11-04] 设置面板开关回填依据
               sessionsDeleteSync: eff.sessionsDeleteSync !== false,   // [9999.9.26] 覆盖删除开关回填
+              rollbackGuard: eff.rollbackGuard !== false,             // [2026-11-29] 防回滚保护开关回填（持久值，非面板临时态）
               // [2026-11-11 UI 化] 体积自愈配置回填（设置面板）
               repoGcThresholdMB: eff.repoGcThresholdMB || 500,
               gcOrphanRatio: Number(eff.gcOrphanRatio) > 0 ? Number(eff.gcOrphanRatio) : 0.5,
@@ -5804,8 +5845,11 @@ module.exports = {
               // 包括尚未落盘的宿主内存尾巴。普通下载仍按 snapshotSafety 配置，不堆自动快照。
               const body = await readJsonBody(req)
               const force = body.force === true
+              /* [2026-11-29] 只要本次下载「可能覆盖本机」，就先整组备份——包括
+                 rollbackGuard=false（允许回滚）的普通下载，不只 force。 */
+              const mayOverwrite = force || eff.rollbackGuard === false
               let safetyName
-              if (force) {
+              if (mayOverwrite) {
                 safetyName = `pre-force-download-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`
                 try {
                   const liveSessions = join(dshHome(), 'sessions')
@@ -5869,7 +5913,7 @@ module.exports = {
               if (typeof body[key] === 'boolean') patch[key] = body[key]
             }
             if (typeof body.snapshotLocalKeep === 'number' && body.snapshotLocalKeep >= 1) patch.snapshotLocalKeep = Math.floor(body.snapshotLocalKeep)
-            for (const key of ['autoSync', 'syncOnStartup', 'syncSkills', 'syncSessions', 'syncSettings', 'syncPlugins', 'syncKnowledge', 'syncMemory', 'sessionsParts', 'sessionsDeleteSync']) {
+            for (const key of ['autoSync', 'syncOnStartup', 'syncSkills', 'syncSessions', 'syncSettings', 'syncPlugins', 'syncKnowledge', 'syncMemory', 'sessionsParts', 'sessionsDeleteSync', 'rollbackGuard']) {
               if (typeof body[key] === 'boolean') patch[key] = body[key]
             }
             if (typeof body.intervalMinutes === 'number' && body.intervalMinutes >= 1) patch.intervalMinutes = body.intervalMinutes
@@ -5919,7 +5963,7 @@ module.exports = {
               const __dir = typeof dshHome === 'function' ? dshHome() : null
               if (__dir) {
                 __fs.mkdirSync(join(__dir, 'logs'), { recursive: true })
-                __fs.appendFileSync(join(__dir, 'logs', 'dsh-sync-init.log'), `${new Date().toISOString()} PUT patchKeys=[${Object.keys(patch)}] eff={intervalMinutes:${syncSettings().intervalMinutes},syncMemory:${syncSettings().syncMemory},sessionsStrategy:${syncSettings().sessionsStrategy},snapshotLocalKeep:${syncSettings().snapshotLocalKeep}} fail=${settingsPersistFailed ? JSON.stringify(settingsPersistFailed) : 'none'}\n`)
+                __fs.appendFileSync(join(__dir, 'logs', 'dsh-sync-init.log'), `${new Date().toISOString()} PUT patchKeys=[${Object.keys(patch)}] eff={intervalMinutes:${syncSettings().intervalMinutes},syncMemory:${syncSettings().syncMemory},sessionsStrategy:${syncSettings().sessionsStrategy},snapshotLocalKeep:${syncSettings().snapshotLocalKeep},sessionsDeleteSync:${syncSettings().sessionsDeleteSync},rollbackGuard:${syncSettings().rollbackGuard}} fail=${settingsPersistFailed ? JSON.stringify(settingsPersistFailed) : 'none'}\n`)
               }
             } catch {}
             if (settingsPersistFailed) { sendJson(res, 500, { error: "设置写回失败（仅本次运行生效，重启会丢）: " + settingsPersistFailed + (configError ? " [Config层: " + configError + "]" : "") }); return }
@@ -5929,7 +5973,7 @@ module.exports = {
               const __dir = typeof dshHome === 'function' ? dshHome() : null
               if (__dir) {
                 __fs.mkdirSync(join(__dir, 'logs'), { recursive: true })
-                __fs.appendFileSync(join(__dir, 'logs', 'dsh-sync-init.log'), `${new Date().toISOString()} PUT patchKeys=[${Object.keys(patch)}] eff={intervalMinutes:${syncSettings().intervalMinutes},syncMemory:${syncSettings().syncMemory},sessionsStrategy:${syncSettings().sessionsStrategy},snapshotLocalKeep:${syncSettings().snapshotLocalKeep}} fail=${settingsPersistFailed ? JSON.stringify(settingsPersistFailed) : 'none'}\n`)
+                __fs.appendFileSync(join(__dir, 'logs', 'dsh-sync-init.log'), `${new Date().toISOString()} PUT patchKeys=[${Object.keys(patch)}] eff={intervalMinutes:${syncSettings().intervalMinutes},syncMemory:${syncSettings().syncMemory},sessionsStrategy:${syncSettings().sessionsStrategy},snapshotLocalKeep:${syncSettings().snapshotLocalKeep},sessionsDeleteSync:${syncSettings().sessionsDeleteSync},rollbackGuard:${syncSettings().rollbackGuard}} fail=${settingsPersistFailed ? JSON.stringify(settingsPersistFailed) : 'none'}\n`)
               }
             } catch {}
             sendJson(res, 200, { settings: safe, hasToken: typeof token === 'string' && token !== '' })

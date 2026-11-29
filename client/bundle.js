@@ -117,10 +117,10 @@ window.__ModuleLoader__.load({
       downloadBtn: '下载',
       uploadHint: '本地 → 云端：把本机的会话、设置、插件清单、技能、知识库推上去',
       downloadHint: '云端 → 本地：普通下载会保留本机领先云端的会话，防止未上传内容被旧版回滚',
-      rollbackGuardLabel: '防回滚保护',
-      rollbackGuardHint: '勾选：保留本机领先云端的会话，防止未上传内容被旧版回滚；取消：下载按云端整份覆盖，覆盖前自动备份',
-      forceDownloadConfirm: '确定用云端版本覆盖本机？\n· 两边内容不同也按云端为准，包括分叉、同序号不同内容、较短版本\n· 本机有而云端没有的会话也会删除\n· 操作前会备份本机会话到 pre-force-download 快照，之后可恢复\n· 覆盖后需重启 DSH，避免已打开会话的内存旧状态写回磁盘\n确定继续？',
-      forceDownloadDone: '强制覆盖完成（重启 DSH 后使用云端会话版本）',
+      rollbackGuardLabel: '防回滚保护（持久）',
+      rollbackGuardHint: '开启（默认）：任何下载都不会把本机领先云端的会话覆盖成旧版，防丢对话。关闭：允许云端旧版覆盖本机，下载前自动整组备份到 pre-force-download 快照。改动需点「保存」才生效，且重启 DSH 后仍保留。',
+      forceDownloadConfirm: '确定允许「云端旧版覆盖本机」？\n· 本机领先云端的会话会被倒回云端版本，不可逆（只能靠备份快照恢复）\n· 本机有而云端没有的会话也可能被删除\n· 操作前会整组备份到 pre-force-download 快照\n· 覆盖后需重启 DSH，避免已打开会话的内存旧状态写回磁盘\n确定继续？',
+      forceDownloadDone: '已允许回滚的下载完成（重启 DSH 后生效；快照可恢复）',
       stopBtn: '停止同步',
       stopHint: '安全停止当前同步：杀掉在跑的 git 进程树，锁与半截包自动清理，可立即重试',
       stopDone: '已停止（终止 git 进程）',
@@ -262,10 +262,10 @@ window.__ModuleLoader__.load({
       downloadBtn: 'Download',
       uploadHint: 'Local → remote: push sessions, settings, plugins, skills and knowledge',
       downloadHint: 'Remote → local: safe download preserves local sessions ahead of the cloud to prevent rollback',
-      rollbackGuardLabel: 'Rollback protection',
-      rollbackGuardHint: 'Checked: preserve local sessions ahead of the cloud. Unchecked: download fully overwrites local content with the cloud version after a backup',
-      forceDownloadConfirm: 'Overwrite local content with the cloud version?\n· Cloud wins for all differences: forks, same-seq edits, and shorter versions\n· Local-only sessions will be deleted\n· Local sessions are backed up to a pre-force-download snapshot first\n· Restart DSH afterward so in-memory state cannot write old content back\nContinue?',
-      forceDownloadDone: 'Forced overwrite complete (restart DSH to use cloud session versions)',
+      rollbackGuardLabel: 'Rollback protection (persisted)',
+      rollbackGuardHint: 'On (default): no download can replace a local session that is ahead of the cloud with an older cloud version. Off: allow the cloud version to overwrite local content; sessions are backed up to a pre-force-download snapshot first. Click Save to persist; survives DSH restart.',
+      forceDownloadConfirm: 'Allow the cloud version to overwrite local content?\n· Sessions ahead of the cloud will be rolled back to the cloud version — irreversible except via the backup snapshot\n· Local-only sessions may be deleted\n· All local sessions are backed up to a pre-force-download snapshot first\n· Restart DSH afterward so in-memory state cannot write old content back\nContinue?',
+      forceDownloadDone: 'Download finished with rollback allowed (restart DSH to apply; the snapshot can restore it)',
       stopBtn: 'Stop sync',
       stopHint: 'Safely stop the running sync: kills the git process tree; locks and partial packs are auto-cleaned, retry immediately',
       stopDone: 'Stopped (git processes killed)',
@@ -769,6 +769,10 @@ window.__ModuleLoader__.load({
       // [2026-11-04] 会话增量上传：默认 true（用户钦定默认开，可在面板关）。
       // 会话删除传导：默认 true（上传删云端多余 + 下载删本机多余；有防回滚/prune 白名单守卫）。
       const [sessionsDeleteSync, setSessionsDeleteSync] = useState(true)
+      // [2026-11-29 事故修复] 防回滚保护改为持久设置（后端 rollbackGuard）。
+      // 原实现只有 useState(true)：refresh 不回填、PUT 不接收、也不落盘 →
+      // 页面一刷新回到默认，用户勾没勾完全无从保证（11-29 覆盖事故的直接成因之一）。
+      // 现在：初值只是占位，refresh() 立刻用后端值覆盖；保存时随 patch 一起提交。
       const [rollbackGuard, setRollbackGuard] = useState(true)
       const [conflictMode, setConflictMode] = useState('ai')
       // [2026-11-11 UI 化] 体积自愈：gc 体积线 / 孤儿占比线（UI 用 %）/ 孤儿 gc 下限 / 自动删仓重建总闸
@@ -801,6 +805,8 @@ window.__ModuleLoader__.load({
         setSyncOnStartup(d.syncOnStartup)
         // 后端缺字段（旧版宿主半）时按默认开处理，避免面板显示成关
         setSessionsDeleteSync(d.sessionsDeleteSync !== false)
+        // [2026-11-29] 防回滚保护从后端回填（持久值）；缺字段按「保护开」处理
+        setRollbackGuard(d.rollbackGuard !== false)
         setConflictMode(d.conflictMode)
         // [2026-11-11 UI 化] 体积自愈配置回填（后端缺字段按默认处理；占比 UI 存 %，后端存 0-1）
         setGcThreshold(Number(d.repoGcThresholdMB) > 0 ? Number(d.repoGcThresholdMB) : 500)
@@ -839,12 +845,16 @@ window.__ModuleLoader__.load({
         } catch (e) { onToast(t('syncFailed') + ': ' + e.message, 4000) }
         finally { setBusy(false); refresh() }
       }
-      // 勾选防回滚=普通下载；取消勾选=本次云端强制覆盖（先确认+服务端备份）。
+      // [2026-11-29 事故修复] 下载不再由「面板临时勾选」决定覆盖强度：
+      //   · rollbackGuard（持久设置）= 允许云端旧版覆盖本机？true 时任何下载都不会倒回旧版。
+      //   · 请求体恒发 force:false —— force 只影响「删本机独有会话」的白名单门槛，
+      //     不该再兼职「绕过 seq 防回滚守卫」（那正是 11-29 丢会话的写法）。
+      //   · rollbackGuard=false 时服务端会自动先备份整组会话到 pre-force-download 快照。
       const doDownload = async () => {
         if (!rollbackGuard && typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(t('forceDownloadConfirm'))) return
         setBusy(true)
         try {
-          const r = await fetch(API + '/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: !rollbackGuard }) })
+          const r = await fetch(API + '/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: false }) })
           const d = await r.json().catch(() => ({}))
           if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status)
           onToast(t(rollbackGuard ? 'syncDone' : 'forceDownloadDone'), rollbackGuard ? 2600 : 5000)
@@ -918,7 +928,7 @@ window.__ModuleLoader__.load({
       }
       const doSave = async () => {
         try {
-          const patch = { repoUrl, branch, intervalMinutes, autoSync, syncOnStartup, conflictMode, syncSkills: g.skills, syncSessions: g.sessions, syncSettings: g.settings, syncPlugins: g.plugins, syncMemory: g.memory, syncKnowledge: g.knowledge, memoryStrategy: gs.memory, knowledgeStrategy: gs.knowledge, skillsStrategy: gs.skills, sessionsStrategy: gs.sessions, settingsStrategy: gs.settings, pluginsStrategy: gs.plugins, snapshotAuto: snapCfg.auto, snapshotSkills: snapCfg.skills, snapshotLocalKeep: snapCfg.localKeep, sessionsDeleteSync, repoGcThresholdMB: gcThreshold, gcOrphanRatio: (Number(gcOrphanRatioPct) || 0) / 100, gcOrphanMinPackMB: gcOrphanMinPack, rebuildAutoEnabled: rebuildAuto, rebuildEveryUploads: rebuildEvery }
+          const patch = { repoUrl, branch, intervalMinutes, autoSync, syncOnStartup, conflictMode, syncSkills: g.skills, syncSessions: g.sessions, syncSettings: g.settings, syncPlugins: g.plugins, syncMemory: g.memory, syncKnowledge: g.knowledge, memoryStrategy: gs.memory, knowledgeStrategy: gs.knowledge, skillsStrategy: gs.skills, sessionsStrategy: gs.sessions, settingsStrategy: gs.settings, pluginsStrategy: gs.plugins, snapshotAuto: snapCfg.auto, snapshotSkills: snapCfg.skills, snapshotLocalKeep: snapCfg.localKeep, sessionsDeleteSync, rollbackGuard, repoGcThresholdMB: gcThreshold, gcOrphanRatio: (Number(gcOrphanRatioPct) || 0) / 100, gcOrphanMinPackMB: gcOrphanMinPack, rebuildAutoEnabled: rebuildAuto, rebuildEveryUploads: rebuildEvery }
           if (token !== '') patch.token = token
           await putSettings(patch)
           setToken('')
