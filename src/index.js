@@ -42,6 +42,7 @@
 const { execFile } = require('node:child_process')
 const { randomUUID, createHash } = require('node:crypto')
 const fsP = require('node:fs/promises')
+const { cloudOwners, localOwners, downloadConflict, assertUniqueCloudOwners } = require('./session-workspace-guard.js')
 const { join, relative, resolve, sep } = require('node:path')
 const { homedir, hostname } = require('node:os')
 // settings 服务要求 schemastery schema（可调用 + toJSON；zod 不兼容，register 会抛错被吞）。
@@ -2845,6 +2846,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // 3. overlay live snapshot onto the baseline: shadow now = baseline + local deltas
   // remote（覆盖·远端为准）组本地是只读镜像：不推送本机版本
   await mirrorLiveToShadow(spec.filter(g => g.strategy !== 'remote'), repoDir, eff)
+  assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
   // 3.1 [2026-11-05 覆盖·9999.9.26] 上传 = 本地为准（纯机械镜像，无任何判断）：
   //     影子仓 ws/<工作区>/ 里本机 live 没有的会话目录 → 直接删（随本次 push 生效）。
   //     9.25 的墓碑/基线/9.26 初版的吸收对齐全部退役：用户钦定「不管啥内容新不新，
@@ -2917,6 +2919,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
 
   // [2026-11-09 体积自愈] 推送前置体积巡检 + 自动 gc
   await gcIfBloated(binary, repoDir, eff, logger)
+  assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
 
   // 4. commit on a fresh branch
   await gitExec(binary, ['checkout', '-b', branch], repoDir)
@@ -3024,6 +3027,8 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   try { changedRaw = await gitExec(binary, ['diff', '--name-only', lastSynced, 'FETCH_HEAD'], repoDir) } catch {}
   const changed = changedRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   let applied = 0, skipped = 0
+  const cloudSessionOwners = cloudOwners((await gitExec(binary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+  const localSessionOwners = await localOwners(join(dshHome(), 'sessions'))
   state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
 
   /* [2026-11-09 runPull part 组装] 预扫描 part 路径，按会话目录分组；
@@ -3042,6 +3047,14 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   }
   // 主循环：跳过 part 文件与 jsonl 会话，其余按原逻辑
   for (const p of changed) {
+    if (p.startsWith('sessions/ws/')) {
+      const parsed = p.split('/')
+      const id = parsed[4]
+      if (id?.startsWith('session-') && /^(session\.v4\.jsonl|session\.v4\.jsonl\.zstd|session\.v4\.jsonl\.zstd\.part\d{4})$/.test(parsed[5] || '')) {
+        const ownerConflict = downloadConflict(id, localWorkspaceKey(parsed[3]), localSessionOwners, cloudSessionOwners)
+        if (ownerConflict) { skipped++; continue }
+      }
+    }
     if (partDirs.has(p.slice(0, p.lastIndexOf('/')))) continue
     if (jsonlDirs.has(p.slice(0, p.lastIndexOf('/')))) continue
     const livePath = resolveLivePath(spec, p)
@@ -3094,6 +3107,10 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   /* [2026-11-09 runPull part 组装] 处理分片会话：按目录拼接 FETCH_HEAD 的 parts，
      对比 lastSynced 基线做 untouched 判定，完整性门后落地为单文件 .zstd。 */
   for (const partDir of partDirs.keys()) {
+    const parsed = partDir.split('/')
+    const id = parsed[4]
+    const ownerConflict = id?.startsWith('session-') && downloadConflict(id, parsed[3], localSessionOwners, cloudSessionOwners)
+    if (ownerConflict) { skipped++; continue }
     const shadowRel = partDir // e.g. 'sessions/ws/Evelyn/session-xxx'
     const liveZstdPath = resolveLivePath(spec, shadowRel + '/session.v4.jsonl.zstd')
     if (!liveZstdPath) { logger?.warn?.(`[dsh-sync] runPull: 无法解析 ${shadowRel} 的 live 路径，跳过`); continue }
@@ -3131,13 +3148,19 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
      （--C-Users-...--）。旧代码只按 dirName 建键 → get('1')=undefined → cwd 归一自
      exp.5 起一直没生效（被 exp.6 机械覆盖掩盖）、9999.9.48 落地补挂组在真实路径下
      不触发（下载落地仍孤儿）。folderKey+dirName 双键都指向 path。 */
-  const pullPathByDirName = new Map((await loadWorkspaceMap()).flatMap((m) => [[m.dirName, m.path], [m.folderKey, m.path]]))
+  const pullWorkspaceMap = await loadWorkspaceMap()
+  const pullPathByDirName = new Map(pullWorkspaceMap.flatMap((m) => [[m.dirName, m.path], [m.folderKey, m.path]]))
+  const localDirByKey = new Map(pullWorkspaceMap.map((m) => [m.folderKey, m.dirName]))
   /* [9999.9.48 落地即挂组] jsonl 车道落地会话收集表：wsPath → [sessionId]。 */
   const jsonlByWs = new Map()
   for (const jsonlDir of jsonlDirs.keys()) {
     const shadowRel = jsonlDir
     const liveZstdPath = resolveLivePath(spec, shadowRel + '/session.v4.jsonl.zstd')
     if (!liveZstdPath) { skipped++; continue }
+    const idMatch = shadowRel.match(/(session-[^/]+)$/)
+    const wsParts = shadowRel.split('/')
+    const ownerConflict = idMatch && downloadConflict(idMatch[1], localDirByKey.get(wsParts[2]) || wsParts[2], localSessionOwners, cloudSessionOwners)
+    if (ownerConflict) { skipped++; continue }
     /* [9999.9.48] dirName→本机工作区 path 解析提到循环体作用域（cwd 归一与落地后
        补挂组共用；本机无对应工作区时为 null，与阶段一「本机无同名工作区完全不碰」同规格）。 */
     const dirNamePull = shadowRel.split('/')[2]
@@ -4710,6 +4733,7 @@ module.exports = {
           }
         } catch (e) { try { ctx.logger?.warn?.('dsh-sync: order export(upload): ' + (e && e.message)) } catch {} }
       }
+      assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
       await gitExec(eff.gitBinary, ['add', '-A'], repoDir)
       let commitOk = false
       try {
@@ -4813,6 +4837,8 @@ module.exports = {
       }
       const hasRemote = await gitExec(eff.gitBinary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
       if (!hasRemote) return { downloaded: false, empty: true }
+      const cloudSessionOwners = cloudOwners((await gitExec(eff.gitBinary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+      const localSessionOwners = await localOwners(join(dshHome(), 'sessions'))
       /* 执行下载时，即使 FETCH_HEAD 与 HEAD 相同，也重置影子仓工作树：
          提交相同不代表工作树干净（例如上传中断后可能留有本机改动）。
          对齐影子仓不代表覆盖或删除本机会话；后续仍检查同步设置与保护条件。 */
@@ -5040,6 +5066,10 @@ module.exports = {
             let cloudWsDirs = []
             try { cloudWsDirs = await fsP.readdir(source, { withFileTypes: true }) } catch {}
             const byWorkspace = {}
+            const localSessionOwners = await localOwners(localRoot)
+            const cloudSessionOwners = cloudOwners((await gitExec(eff.gitBinary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+            const workspaceEntries = await loadWorkspaceMap()
+            const localDirByKey = new Map(workspaceEntries.map((m) => [m.folderKey, encodeWorkspaceDir(m.path)]))
             /* [9999.9.26] 9.25 的墓碑段已退役：纯机械镜像下删除传导 = 上传删云端多余
                （pruneCloudExtras）+ 下载删本机多余（pruneLocalOnlySessions），不需要
                「删除名单」。 */
@@ -5212,6 +5242,13 @@ module.exports = {
               let wrote = false
               const cwsSessionIds = []
               for (const [sid, copies] of grp.copies) {
+                const conflict = downloadConflict(sid, localDirByKey.get(grp.targetDirName) || grp.targetDirName, localSessionOwners, cloudSessionOwners)
+                if (conflict) {
+                  const detail = `${grp.targetDirName}/${sid}: ${conflict}`
+                  skipped.push(detail)
+                  try { logger?.warn?.('[dsh-sync] 会话跨工作区保护跳过: ' + detail) } catch {}
+                  continue
+                }
                 const dstSession = join(targetWsDir, sid)
                 const localZst = join(dstSession, 'session.v4.jsonl.zstd') // [parts] 本机恒单文件
                 let localSt = null
@@ -5775,8 +5812,8 @@ module.exports = {
               syncSettings: eff.syncSettings, syncPlugins: eff.syncPlugins,
               syncMemory: eff.syncMemory, syncKnowledge: eff.syncKnowledge,
               sessionsParts: eff.sessionsParts !== false,   // [2026-11-04] 设置面板开关回填依据
-              sessionsDeleteSync: eff.sessionsDeleteSync !== false,   // [9999.9.26] 覆盖删除开关回填
-              rollbackGuard: eff.rollbackGuard !== false,             // [2026-11-29] 防回滚保护开关回填（持久值，非面板临时态）
+              sessionsDeleteSync: eff.sessionsDeleteSync !== false,   // 删除传导开关回填
+              rollbackGuard: eff.rollbackGuard !== false,             // 持久防回滚开关回填
               // [2026-11-11 UI 化] 体积自愈配置回填（设置面板）
               repoGcThresholdMB: eff.repoGcThresholdMB || 500,
               gcOrphanRatio: Number(eff.gcOrphanRatio) > 0 ? Number(eff.gcOrphanRatio) : 0.5,
@@ -5815,6 +5852,7 @@ module.exports = {
             if (release === null) { sendJson(res, 400, { error: '另一个同步进程正在运行' }); return }
             try {
               activeDirections.add('upload')
+              assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
               const r = await runUpload(eff)
               sendJson(res, 200, r)
             } catch (e) { sendJson(res, 400, { error: String(e && e.message || e) }) }
