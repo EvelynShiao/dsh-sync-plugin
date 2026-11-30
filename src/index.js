@@ -4813,9 +4813,9 @@ module.exports = {
       }
       const hasRemote = await gitExec(eff.gitBinary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
       if (!hasRemote) return { downloaded: false, empty: true }
-      /* [2026-11-29 修复] 移除极速短路：会话下载总是无条件执行（账本短路已同步移除），
-         云端被截断/清空重建时 HEAD 不变但内容已变，短路会导致「下载完成」实为空转。
-         删除哪些本机独有会话受 sessionsDeleteSync 开关控制，不受本短路影响。 */
+      /* 执行下载时，即使 FETCH_HEAD 与 HEAD 相同，也重置影子仓工作树：
+         提交相同不代表工作树干净（例如上传中断后可能留有本机改动）。
+         对齐影子仓不代表覆盖或删除本机会话；后续仍检查同步设置与保护条件。 */
       let headSha = null, fetchSha = null
       try {
         headSha = String(await gitExec(eff.gitBinary, ['rev-parse', 'HEAD'], repoDir)).trim()
@@ -5255,10 +5255,9 @@ module.exports = {
                    快路径=逐行比对内容完全相同才跳过（B 段「size 相同跳过」的内容级等价物，
                    免每轮无谓 rm+重写；单帧重建字节与宿主多帧追加必然不同，不能比字节）。 */
                 if (best.zstName === '::jsonl::') {
-                  /* [2026-11-29 修复] 移除账本短路：会话下载总是无条件执行（哪怕 size/mtime 都没变），
-                     必须读云端 jsonl 逐行比对——云端被截断/清空重建时 HEAD 与账本均不变，短路会导致
-                     「下载完成」实为空转。等价跳过仅保留「逐行完全相同才跳过」；删除本机独有会话受
-                     sessionsDeleteSync 开关控制，不受本账本短路影响。 */
+                  /* 字节数和 mtime 相同不等于内容相同，仍逐行比较 JSONL。
+                     内容相同则不重写；内容不同仍须通过防回滚及落地检查。
+                     整个会话的删除传导由 sessionsDeleteSync 和删除保护条件另行控制。 */
                   let cloudLines = []
                   try { cloudLines = jsonlLinesOf(await fsP.readFile(join(best.sessionDir, 'session.v4.jsonl'), 'utf8')) } catch {}
                   if (!cloudLines.length) { applied.push(src.to + ' -> SKIP ' + sid + ' (jsonl 空：' + best.dirName + ')'); continue }
