@@ -4813,20 +4813,19 @@ module.exports = {
       }
       const hasRemote = await gitExec(eff.gitBinary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
       if (!hasRemote) return { downloaded: false, empty: true }
-      /* [9999.9.9 下载侧极速短路（窄版）] FETCH_HEAD == HEAD ⇒ 云端 tip 本机影子仓
-         已是同一提交。影子仓工作树只被本插件三条路写（checkout / reset --hard /
-         upload 的 commit），HEAD 即工作树内容 → checkout+reset 的全树扫描（手机实测
-         ~18s，11-21 两次下载各吃一遍）纯白做，直接跳过。唯一脏树场景 = 上传中途被杀
-         （残留的是本机自身内容，车道门会校验，后续上传自会重新收编）。车道差量逻辑
-         照常执行（本地活体可能变了），此短路只免 git 层。 */
+      /* [2026-11-29 修复] 移除极速短路：会话下载总是无条件执行（账本短路已同步移除），
+         云端被截断/清空重建时 HEAD 不变但内容已变，短路会导致「下载完成」实为空转。
+         删除哪些本机独有会话受 sessionsDeleteSync 开关控制，不受本短路影响。 */
       let headSha = null, fetchSha = null
       try {
         headSha = String(await gitExec(eff.gitBinary, ['rev-parse', 'HEAD'], repoDir)).trim()
         fetchSha = String(await gitExec(eff.gitBinary, ['rev-parse', 'FETCH_HEAD'], repoDir)).trim()
       } catch {}
+      // 保留日志但不再短路
       if (headSha && fetchSha && headSha === fetchSha) {
-        syncLogLine('下载极速短路: FETCH_HEAD==HEAD(' + headSha.slice(0, 10) + ')，免 checkout/reset 全树扫描')
-      } else {
+        syncLogLine('下载极速短路已禁用: FETCH_HEAD==HEAD(' + headSha.slice(0, 10) + ')，仍执行会话下载')
+      }
+      {
         /* [2026-11-27 自愈] 对齐失败分两类：仓库本身坏了（对象/ref 损坏）→ 自动重建重克隆
            后重试一次；否则（多为残留 index.lock）保留原有可读报错。 */
         const alignToFetchHead = async () => {
@@ -5256,20 +5255,10 @@ module.exports = {
                    快路径=逐行比对内容完全相同才跳过（B 段「size 相同跳过」的内容级等价物，
                    免每轮无谓 rm+重写；单帧重建字节与宿主多帧追加必然不同，不能比字节）。 */
                 if (best.zstName === '::jsonl::') {
-                  /* [差量化路线 §A 下载端 9999.9.46] 账本短路：云端 jsonl size 与上轮同
-                     （size 变=内容必变；没变=内容同）且本地 .zstd (size,mtime) 与上轮同
-                     → 上轮已验证逐行等价（或刚落地），本轮免读云端全文、免解本地帧。
-                     本地被宿主追加（用户继续聊）→ mtime/size 变 → 账本失效走现流程。
-                     单副本才记账本（多副本 best 可能换目录，size 语义不稳）。 */
-                  const bookKeyD = grp.targetDirName + '/' + sid
-                  const bookD = (state.sessionsLaneBookDl && typeof state.sessionsLaneBookDl === 'object') ? state.sessionsLaneBookDl[bookKeyD] : null
-                  if (copies.length === 1 && bookD && Number(bookD.cloudSize) === best.size && localSt
-                      && Number(bookD.liveSize) === localSt.size && Number(bookD.liveMtimeMs) === localSt.mtimeMs) {
-                    cwsSessionIds.push(sid)
-                    if (!downloadedSessionIds.includes(sid)) downloadedSessionIds.push(sid)
-                    if (!allDownloadedSessionIds.includes(sid)) allDownloadedSessionIds.push(sid)
-                    continue
-                  }
+                  /* [2026-11-29 修复] 移除账本短路：会话下载总是无条件执行（哪怕 size/mtime 都没变），
+                     必须读云端 jsonl 逐行比对——云端被截断/清空重建时 HEAD 与账本均不变，短路会导致
+                     「下载完成」实为空转。等价跳过仅保留「逐行完全相同才跳过」；删除本机独有会话受
+                     sessionsDeleteSync 开关控制，不受本账本短路影响。 */
                   let cloudLines = []
                   try { cloudLines = jsonlLinesOf(await fsP.readFile(join(best.sessionDir, 'session.v4.jsonl'), 'utf8')) } catch {}
                   if (!cloudLines.length) { applied.push(src.to + ' -> SKIP ' + sid + ' (jsonl 空：' + best.dirName + ')'); continue }
