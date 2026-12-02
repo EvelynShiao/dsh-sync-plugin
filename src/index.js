@@ -42,8 +42,10 @@
 const { execFile } = require('node:child_process')
 const { randomUUID, createHash } = require('node:crypto')
 const fsP = require('node:fs/promises')
-const { join, relative, resolve, sep } = require('node:path')
+const { cloudOwners, localOwners, downloadConflict, assertUniqueCloudOwners } = require('./session-workspace-guard.js')
+const { basename, dirname, join, relative, resolve, sep } = require('node:path')
 const { homedir, hostname } = require('node:os')
+const { sessionIdForPayload, readGuard, checkCandidate } = require('./session-excision-guard.js')
 // settings 服务要求 schemastery schema（可调用 + toJSON；zod 不兼容，register 会抛错被吞）。
 // 宿主沙箱内解析打包依赖可能抛 ERR_INTERNAL_ASSERTION（.pnpm 软链），因此优先沿
 // dsh 全局安装取 settings 服务自用的那份副本，本地开发/测试再退回标准 require。
@@ -1060,7 +1062,7 @@ async function contentSignature(dir, opts, limit) {
     } catch { return null }
 }
 async function copyTree(from, to, opts) {
-  const { includeFiles, excludeDirs, excludeNames, followSymlinks } = opts || {}
+  const { includeFiles, excludeDirs, excludeNames, followSymlinks, beforeCopy } = opts || {}
   await fsP.mkdir(to, { recursive: true })
   let entries
   try { entries = await fsP.readdir(from, { withFileTypes: true }) } catch { return }
@@ -1075,6 +1077,7 @@ async function copyTree(from, to, opts) {
       let stat
       try { stat = followSymlinks ? await fsP.stat(join(from, ent.name)) : ent } catch { continue }
       if (!stat || !stat.isFile()) continue
+      if (beforeCopy && !await beforeCopy(join(from, ent.name), join(to, ent.name))) continue
       try { await fsP.copyFile(join(from, ent.name), join(to, ent.name)) } catch {}
     }
   }
@@ -1331,6 +1334,59 @@ const ORDER_FILE = 'workspace-order.json'
 const memorySqlitePath = (home) => join(home, 'profiles', 'web', '.dsh-session-kit', 'memory.sqlite')
 const titleFromPath = (p) => String(p ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || null
 
+/* 绑定键归一化（2026-12-02，与 session-kit 侧 workshopKeyOf 同一规则）：
+   任意机器的 DSH 家目录（PC: C:\...\DeepSeekHarness\.dsh、手机: /root/.dsh、~/.dsh）
+   折叠成 ~/.dsh/<相对段>。两台机写进 memory.sqlite 的键逐字节一致后，
+   memory 组整库覆盖才不会互相冲掉工作区绑定。不在任何 .dsh 家目录下的路径退回原样。 */
+const dshHomeNorm = () => String(dshHome() ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+function workshopKeyOfDsh(pathValue) {
+  if (typeof pathValue !== 'string' || pathValue.length === 0) return ''
+  const norm = pathValue.replace(/\\/g, '/').replace(/\/+$/, '')
+  const home = dshHomeNorm()
+  const lower = norm.toLowerCase()
+  const homeLower = home.toLowerCase()
+  if (homeLower && lower === homeLower) return '~/.dsh'
+  if (homeLower && lower.startsWith(homeLower + '/')) return '~/.dsh/' + norm.slice(home.length + 1)
+  const matched = norm.match(/^(?:.*?)\/\.dsh((?:\/.*)?)$/)
+  if (matched) return '~/.dsh' + matched[1]
+  return norm
+}
+/** 写库前把键统一归一化；同键先到先得（与 session-kit normalizePromptWorkshop 一致）。 */
+function normalizeWorkshopKeys(wp) {
+  const out = {}
+  for (const [k, v] of Object.entries(wp ?? {})) {
+    const nk = workshopKeyOfDsh(k)
+    if (!nk || Object.prototype.hasOwnProperty.call(out, nk)) continue
+    out[nk] = v
+  }
+  return out
+}
+/* memory.sqlite 写入包装：busy_timeout + 对 locked/busy 退避重试。
+   教训（2026-11-30/12-01 日志三连）：下载收尾紧跟 sqlite 全量重建，宿主还握着连接，
+   裸写直接 'database is locked'，且失败只进日志、下载照报成功 → 绑定静默丢失。 */
+async function withMemoryDbWrite(home, label, fn) {
+  const fsx = require('node:fs')
+  const { DatabaseSync } = require('node:sqlite')
+  const logp = join(dshHome(), 'logs', 'dsh-sync-init.log')
+  const logLine = (msg) => { try { fsx.appendFileSync(logp, `${new Date().toISOString()} ${msg}\n`) } catch {} }
+  let lastErr = null
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    let db = null
+    try {
+      db = new DatabaseSync(memorySqlitePath(home))
+      try { db.exec('PRAGMA busy_timeout = 8000') } catch {}
+      return await fn(db)
+    } catch (e) {
+      lastErr = e
+      const msg = String((e && e.message) || e)
+      logLine(`${label} 写库第${attempt}/4次失败: ${msg}`)
+      if (!/locked|busy/i.test(msg)) break
+      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt))
+    } finally { try { db?.close() } catch {} }
+  }
+  throw lastErr
+}
+
 /* memory.sqlite 健康探测（2026-10-17 新增）。
    为什么需要它：提示词绑定的真相在这个 SQLite 里，而它是**二进制单文件**，
    宿主被杀/断电/写一半就可能截断（实测：文件头声明 662 页、实际只有 597 页，
@@ -1357,6 +1413,7 @@ async function readPromptBindings(home, titleToPath) {
   try {
     const { DatabaseSync } = require('node:sqlite')
     const db = new DatabaseSync(memorySqlitePath(home), { readOnly: true })
+    try { db.exec('PRAGMA busy_timeout = 5000') } catch {}
     let row = null
     try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } finally { db.close() }
     if (!row?.value) return null
@@ -1389,6 +1446,7 @@ async function readPromptWorkshopState(home) {
   try {
     const { DatabaseSync } = require('node:sqlite')
     const db = new DatabaseSync(memorySqlitePath(home), { readOnly: true })
+    try { db.exec('PRAGMA busy_timeout = 5000') } catch {}
     let row = null
     try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } finally { db.close() }
     if (!row?.value) return null
@@ -1402,9 +1460,7 @@ async function applyPromptBindings(home, bindings, titleToPath) {
   if (!bindings || typeof bindings !== 'object') return { ok: true, changed: 0 }
   let changed = 0
   try {
-    const { DatabaseSync } = require('node:sqlite')
-    const db = new DatabaseSync(memorySqlitePath(home))
-    try {
+    await withMemoryDbWrite(home, 'applyPromptBindings', (db) => {
       let row = null
       try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } catch {}
       const j = row?.value ? JSON.parse(row.value) : {}
@@ -1412,15 +1468,16 @@ async function applyPromptBindings(home, bindings, titleToPath) {
       for (const [title, preset] of Object.entries(bindings)) {
         const localPath = titleToPath.get(title)
         if (!localPath || typeof preset !== 'string') continue
-        if (wp[localPath] !== preset) { wp[localPath] = preset; changed++ }
+        const key = workshopKeyOfDsh(localPath)
+        if (wp[key] !== preset) { wp[key] = preset; changed++ }
       }
       if (changed > 0) {
-        j.workspacePresets = wp
+        j.workspacePresets = normalizeWorkshopKeys(wp)
         db.prepare("INSERT INTO memory_settings (key, value, updated_at) VALUES ('promptWorkshop', ?, ?) " +
           "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
           .run(JSON.stringify(j), Date.now())
       }
-    } finally { db.close() }
+    })
   } catch (e) {
     /* 原实现是裸 catch 返回 {ok:false} —— 上层只看 ok 不看原因，库坏了就是
        「同步显示成功但绑定没写进去」，永远查不到。这里补日志（2026-10-17）。 */
@@ -1442,18 +1499,16 @@ async function applyPromptBindings(home, bindings, titleToPath) {
 async function applyPromptWorkshopState(home, state2, titleToPath) {
   if (!state2 || typeof state2 !== 'object' || !Array.isArray(state2.versions)) return { ok: true, changed: 0 }
   try {
-    const { DatabaseSync } = require('node:sqlite')
-    const db = new DatabaseSync(memorySqlitePath(home))
-    try {
+    return await withMemoryDbWrite(home, 'applyPromptWorkshopState', (db) => {
       let row = null
       try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } catch {}
       const j = row?.value ? JSON.parse(row.value) : {}
       const wp = {}
       for (const [title, preset] of Object.entries(state2.bindings ?? {})) {
         const localPath = titleToPath.get(title)
-        if (localPath && typeof preset === 'string') wp[localPath] = preset
+        if (localPath && typeof preset === 'string') wp[workshopKeyOfDsh(localPath)] = preset
       }
-      const next = { ...j, versions: state2.versions, workspacePresets: wp, autoApply: state2.autoApply === true }
+      const next = { ...j, versions: state2.versions, workspacePresets: normalizeWorkshopKeys(wp), autoApply: state2.autoApply === true }
       const nextStr = JSON.stringify(next)
       const curStr = row?.value ?? ''
       if (nextStr === curStr) return { ok: true, changed: 0 }
@@ -1466,7 +1521,7 @@ async function applyPromptWorkshopState(home, state2, titleToPath) {
           `${new Date().toISOString()} applyPromptWorkshopState: versions=${state2.versions.length} bindings=${Object.keys(wp).length}（重启 DSH 后 session-kit 重生成 preset 文件）\n`)
       } catch {}
       return { ok: true, changed: 1 }
-    } finally { db.close() }
+    })
   } catch (e) {
     try {
       const fsx = require('node:fs')
@@ -1799,11 +1854,13 @@ async function applyWorkspaceOrder(order, ctx) {
     for (const w of Object.values(table)) if (w?.title && w.path) titleToPath2.set(w.title, w.path)
     const wr = await applyPromptWorkshopState(dshHome(), order.promptWorkshop, titleToPath2)
     if (wr?.ok) bindingsChanged = wr.changed || 0
+    else ctx?.logger?.warn?.('[dsh-sync] 提示词工坊状态应用失败（重试后仍失败，绑定保持库内现状）: ' + (wr?.error || 'unknown'))
   } else if (order.promptBindings && typeof order.promptBindings === 'object') {
     const titleToPath = new Map()
     for (const w of Object.values(table)) if (w?.title && w.path) titleToPath.set(w.title, w.path)
     const br = await applyPromptBindings(dshHome(), order.promptBindings, titleToPath)
     if (br?.ok) bindingsChanged = br.changed || 0
+    else ctx?.logger?.warn?.('[dsh-sync] 提示词绑定应用失败（重试后仍失败）: ' + (br?.error || 'unknown'))
   }
   // 手动排序桥接回写：云端顺序落成本机文件，session-kit 客户端按「savedAt 新者胜」种进浏览器。
   // savedAt=下载时刻（比两台设备各自的上次推送都新）→ 对端浏览器下次加载必然采纳。
@@ -1879,6 +1936,27 @@ function scanZstdFrames(buf) {
   while ((i = buf.indexOf(magic, i + 1)) !== -1) idx.push(i)
   idx.push(buf.length)
   return idx
+}
+
+// 2026-11-30: every landing path checks the local SK marker before touching live.
+async function sessionExcisionReason(livePath, load, format) {
+  const id = sessionIdForPayload(livePath)
+  if (id === null) return null
+  return checkCandidate(await readGuard(dshHome(), id), load, format)
+}
+
+// 2026-11-30: generic restore/browser paths may copy one member of a split
+// payload. Check the complete source chain before allowing any member through.
+async function sessionExcisionFileReason(livePath, loadBlob, loadParts) {
+  const name = basename(livePath)
+  if (/^session\.v4\.jsonl\.zstd\.part\d{4}$/.test(name)) return sessionExcisionReason(livePath, loadParts, 'zstd')
+  return sessionExcisionReason(livePath, loadBlob, name === 'session.v4.jsonl' ? 'jsonl' : 'zstd')
+}
+
+function reportExcisionSkip(logger, id, reason) {
+  const msg = '[dsh-sync] ' + id + ' (' + reason + ')'
+  try { logger?.warn?.(msg) } catch {}
+  syncLogLine(msg)
 }
 
 // ── 会话落地完整性门（2026-10-11 4ce9464e 缺口事故复盘）──────────────────
@@ -2446,8 +2524,10 @@ async function assembleSessionBufFromRev(binary, rev, dirRel, repoDir) {
   try {
     const ls = await gitExec(binary, ['ls-tree', '-r', '--name-only', rev, '--', dirRel], repoDir)
     for (const line of ls.split(/\r?\n/)) {
-      const name = line.trim()
-      if (name && name.startsWith('session.v4.jsonl.zstd.part')) parts.push(name)
+      // 2026-11-30: ls-tree emits repository-relative paths, not basenames.
+      const path = line.trim()
+      const name = path.slice(dirRel.length + 1)
+      if (path.startsWith(dirRel + '/') && /^session\.v4\.jsonl\.zstd\.part\d{4}$/.test(name)) parts.push(name)
     }
   } catch {}
   if (parts.length) {
@@ -2577,6 +2657,11 @@ async function pruneLocalOnlySessions(repoDir, wsGroups, { eff, logger, ctx, sta
       for (const le of localEnts) {
         if (!le.isDirectory() || !le.name.startsWith('session-')) continue
         if (cloudSet.has(le.name)) continue          // 云端还有 → 已按镜像落地
+        // 2026-11-30: force must not turn a locally excised session into a deletion.
+        if (await readGuard(dshHome(), le.name)) {
+          out.guarded.push(le.name + '(删轮保护,保留)')
+          continue
+        }
         // 白名单守卫：从未上传过的本地会话不删
         if (!force && lastCloud && !lastCloud[le.name]) {
           out.guarded.push(le.name + '(本机独有/未上传,保留)')
@@ -2631,7 +2716,7 @@ function sessionMaxTimeBuf(buf) {
   } catch { return 0 }
 }
 
-async function normalizeDownloadedSessions(home) {
+async function normalizeDownloadedSessions(home, logger) {
   const zlib = require('node:zlib')
   const sessionsRoot = join(home, 'sessions')
   const wsByFolder = new Map()
@@ -2675,6 +2760,9 @@ async function normalizeDownloadedSessions(home) {
         try { await fsP.rename(join(sessionsRoot, ws, s.name), join(await bk(), ws + '__' + s.name)); deduped++ } catch {}
         continue
       }
+      // 2026-11-30: an old lineage may already contain a pre-excision copy.
+      const excision = await checkCandidate(await readGuard(home, s.name), () => buf, 'zstd')
+      if (excision) { reportExcisionSkip(logger, s.name, excision); continue }
       // 手机独有 → 归一化：cwd 改本机路径、搬进本机目录
       const folder = String(header?.cwd ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
       const localPath = wsByFolder.get(folder)
@@ -2760,6 +2848,10 @@ async function convergeCloudSessions(home, repoDir, logger) {
       const folder = String(header?.cwd ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
       const localPath = wsByFolder.get(folder)
       if (!localPath) { dirEmpty = false; kept++; continue }   // 映射不上（如手机专用）→ 保留
+      // 2026-11-30: this upload-side rescue also lands remote bytes locally.
+      // Do not promote or discard a lineage just because this device excised it.
+      const excision = await checkCandidate(await readGuard(home, s.name), () => buf, 'zstd')
+      if (excision) { reportExcisionSkip(logger, s.name, excision); dirEmpty = false; kept++; continue }
       const canonicalDir = join('ws', encodeName(folder))
       // ②a [2026-11-02 新者赢] 异 lineage 副本不一定是冗余——它可能比本机新（另一台
       //    机器刚聊完推上来的）。比最大事件时间：本机新/并列 → 删冗余（原语义）；
@@ -2845,6 +2937,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
   // 3. overlay live snapshot onto the baseline: shadow now = baseline + local deltas
   // remote（覆盖·远端为准）组本地是只读镜像：不推送本机版本
   await mirrorLiveToShadow(spec.filter(g => g.strategy !== 'remote'), repoDir, eff)
+  assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
   // 3.1 [2026-11-05 覆盖·9999.9.26] 上传 = 本地为准（纯机械镜像，无任何判断）：
   //     影子仓 ws/<工作区>/ 里本机 live 没有的会话目录 → 直接删（随本次 push 生效）。
   //     9.25 的墓碑/基线/9.26 初版的吸收对齐全部退役：用户钦定「不管啥内容新不新，
@@ -2917,6 +3010,7 @@ async function runPush(binary, eff, { repoDir, instanceId, state, logger, roots,
 
   // [2026-11-09 体积自愈] 推送前置体积巡检 + 自动 gc
   await gcIfBloated(binary, repoDir, eff, logger)
+  assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
 
   // 4. commit on a fresh branch
   await gitExec(binary, ['checkout', '-b', branch], repoDir)
@@ -3024,6 +3118,18 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   try { changedRaw = await gitExec(binary, ['diff', '--name-only', lastSynced, 'FETCH_HEAD'], repoDir) } catch {}
   const changed = changedRaw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
   let applied = 0, skipped = 0
+  const cloudSessionOwners = cloudOwners((await gitExec(binary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+  const localSessionOwners = await localOwners(join(dshHome(), 'sessions'))
+  const excisionSkips = []
+  const shouldSkipExcision = async (livePath, load, format) => {
+    const reason = await sessionExcisionReason(livePath, load, format)
+    if (!reason) return false
+    const id = sessionIdForPayload(livePath)
+    excisionSkips.push({ id, reason })
+    reportExcisionSkip(logger, id, reason)
+    skipped++
+    return true
+  }
   state.pendingBoth = state.pendingBoth && typeof state.pendingBoth === 'object' ? state.pendingBoth : {}
 
   /* [2026-11-09 runPull part 组装] 预扫描 part 路径，按会话目录分组；
@@ -3042,6 +3148,14 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   }
   // 主循环：跳过 part 文件与 jsonl 会话，其余按原逻辑
   for (const p of changed) {
+    if (p.startsWith('sessions/ws/')) {
+      const parsed = p.split('/')
+      const id = parsed[4]
+      if (id?.startsWith('session-') && /^(session\.v4\.jsonl|session\.v4\.jsonl\.zstd|session\.v4\.jsonl\.zstd\.part\d{4})$/.test(parsed[5] || '')) {
+        const ownerConflict = downloadConflict(id, localWorkspaceKey(parsed[3]), localSessionOwners, cloudSessionOwners)
+        if (ownerConflict) { skipped++; continue }
+      }
+    }
     if (partDirs.has(p.slice(0, p.lastIndexOf('/')))) continue
     if (jsonlDirs.has(p.slice(0, p.lastIndexOf('/')))) continue
     const livePath = resolveLivePath(spec, p)
@@ -3084,6 +3198,7 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
         continue
       }
     }
+    if (await shouldSkipExcision(livePath, () => remoteBuf, basename(livePath) === 'session.v4.jsonl' ? 'jsonl' : 'zstd')) continue
     if (!await gateSessionPayload(livePath, remoteBuf, logger)) { skipped++; continue }
     try {
       await atomicWriteFile(livePath, remoteBuf)
@@ -3094,6 +3209,10 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   /* [2026-11-09 runPull part 组装] 处理分片会话：按目录拼接 FETCH_HEAD 的 parts，
      对比 lastSynced 基线做 untouched 判定，完整性门后落地为单文件 .zstd。 */
   for (const partDir of partDirs.keys()) {
+    const parsed = partDir.split('/')
+    const id = parsed[4]
+    const ownerConflict = id?.startsWith('session-') && downloadConflict(id, parsed[3], localSessionOwners, cloudSessionOwners)
+    if (ownerConflict) { skipped++; continue }
     const shadowRel = partDir // e.g. 'sessions/ws/Evelyn/session-xxx'
     const liveZstdPath = resolveLivePath(spec, shadowRel + '/session.v4.jsonl.zstd')
     if (!liveZstdPath) { logger?.warn?.(`[dsh-sync] runPull: 无法解析 ${shadowRel} 的 live 路径，跳过`); continue }
@@ -3114,6 +3233,7 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
     }
     delete state.pendingBoth[shadowRel + '/session.v4.jsonl.zstd']
     // 完整性门（传真实 .zstd 路径，确保 gate 生效）
+    if (await shouldSkipExcision(liveZstdPath, () => remoteBuf, 'zstd')) continue
     if (!await gateSessionPayload(liveZstdPath, remoteBuf, logger)) { skipped++; continue }
     try {
       await atomicWriteFile(liveZstdPath, remoteBuf)
@@ -3131,13 +3251,19 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
      （--C-Users-...--）。旧代码只按 dirName 建键 → get('1')=undefined → cwd 归一自
      exp.5 起一直没生效（被 exp.6 机械覆盖掩盖）、9999.9.48 落地补挂组在真实路径下
      不触发（下载落地仍孤儿）。folderKey+dirName 双键都指向 path。 */
-  const pullPathByDirName = new Map((await loadWorkspaceMap()).flatMap((m) => [[m.dirName, m.path], [m.folderKey, m.path]]))
+  const pullWorkspaceMap = await loadWorkspaceMap()
+  const pullPathByDirName = new Map(pullWorkspaceMap.flatMap((m) => [[m.dirName, m.path], [m.folderKey, m.path]]))
+  const localDirByKey = new Map(pullWorkspaceMap.map((m) => [m.folderKey, m.dirName]))
   /* [9999.9.48 落地即挂组] jsonl 车道落地会话收集表：wsPath → [sessionId]。 */
   const jsonlByWs = new Map()
   for (const jsonlDir of jsonlDirs.keys()) {
     const shadowRel = jsonlDir
     const liveZstdPath = resolveLivePath(spec, shadowRel + '/session.v4.jsonl.zstd')
     if (!liveZstdPath) { skipped++; continue }
+    const idMatch = shadowRel.match(/(session-[^/]+)$/)
+    const wsParts = shadowRel.split('/')
+    const ownerConflict = idMatch && downloadConflict(idMatch[1], localDirByKey.get(wsParts[2]) || wsParts[2], localSessionOwners, cloudSessionOwners)
+    if (ownerConflict) { skipped++; continue }
     /* [9999.9.48] dirName→本机工作区 path 解析提到循环体作用域（cwd 归一与落地后
        补挂组共用；本机无对应工作区时为 null，与阶段一「本机无同名工作区完全不碰」同规格）。 */
     const dirNamePull = shadowRel.split('/')[2]
@@ -3165,6 +3291,7 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
       for (let i = 0; i < liveLines.length; i++) if (liveLines[i] !== cloudLines[i]) { sameContent = false; break }
     }
     if (sameContent) { skipped++; continue }
+    if (await shouldSkipExcision(liveZstdPath, () => cloudLines, 'jsonl')) continue
     let rebuilt = null
     try { rebuilt = sessionsJsonl.buildSessionZstd(cloudLines) } catch { skipped++; continue }
     if (!await gateSessionPayload(liveZstdPath, rebuilt, logger)) { skipped++; continue }
@@ -3279,6 +3406,13 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
         const remoteFile = join(shadowDir, relFrom(livePath, src.from))
         const remoteHave = await fsP.access(remoteFile).then(() => true).catch(() => false)
         try {
+          if (group.name === 'sessions') {
+            const sid = sessionIdForPayload(livePath) || basename(dirname(livePath))
+            const reason = m[1] === 'A'
+              ? await readGuard(dshHome(), sid) && '删轮保护：保留本机会话，不同步删除'
+              : await sessionExcisionFileReason(livePath, () => fsP.readFile(remoteFile), () => readSessionBuf(dirname(remoteFile), '::parts::'))
+            if (reason) { excisionSkips.push({ id: sid, reason }); reportExcisionSkip(logger, sid, reason); skipped++; continue }
+          }
           if (m[1] === 'A') await fsP.rm(livePath, { recursive: true, force: true })   // 仅本地有 → 按远端为准删除
           else { await fsP.mkdir(join(livePath, '..'), { recursive: true }); await fsP.copyFile(remoteFile, livePath) }
           applied++
@@ -3290,7 +3424,7 @@ async function runPull(binary, eff, { repoDir, state, logger, roots }) {
   await gitExec(binary, ['checkout', eff.branch], repoDir).catch(() => {})
   await gitExec(binary, ['reset', '--hard', 'FETCH_HEAD'], repoDir).catch(() => {})
   state.lastSyncedCommit = await gitCurrentCommit(binary, repoDir)
-  return { pulled: true, applied, skipped, changed: changed.length }
+  return { pulled: true, applied, skipped, changed: changed.length, ...(excisionSkips.length ? { excisionSkips } : {}) }
 }
 
 /** git diff --no-index --name-status：差异时退出码非 0 但 stdout 仍列出差异
@@ -3769,6 +3903,9 @@ async function applyRemotePullPlan(binary, eff, { repoDir, state, roots }, plan)
       const remoteBuf = await gitShowBuf(binary, `${BROWSE_REF}:${p.remotePath}`, repoDir)
       const livePath = resolveLivePath(spec, p.logicalPath)
       if (!livePath) { failed.push({ path: p.remotePath, error: '无法映射到 live 路径' }); continue }
+      const excision = await sessionExcisionFileReason(livePath, () => remoteBuf,
+        () => assembleSessionBufFromRev(binary, BROWSE_REF, p.remotePath.slice(0, p.remotePath.lastIndexOf('/')), repoDir))
+      if (excision) { failed.push({ path: p.remotePath, error: excision }); continue }
       if (!await gateSessionPayload(livePath, remoteBuf)) { failed.push({ path: p.remotePath, error: '完整性门隔离（见 sessions/--quarantine--/）' }); continue }
       // 2026-11-01 3.2 止血：.sqlite 走下载门（云端 integrity + 本地 WAL 配套 + 覆盖前快照）
       const isSqlite = livePath.toLowerCase().endsWith('.sqlite')
@@ -4710,6 +4847,7 @@ module.exports = {
           }
         } catch (e) { try { ctx.logger?.warn?.('dsh-sync: order export(upload): ' + (e && e.message)) } catch {} }
       }
+      assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
       await gitExec(eff.gitBinary, ['add', '-A'], repoDir)
       let commitOk = false
       try {
@@ -4813,6 +4951,8 @@ module.exports = {
       }
       const hasRemote = await gitExec(eff.gitBinary, ['rev-parse', '--verify', 'FETCH_HEAD'], repoDir).then(() => true).catch(() => false)
       if (!hasRemote) return { downloaded: false, empty: true }
+      const cloudSessionOwners = cloudOwners((await gitExec(eff.gitBinary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+      const localSessionOwners = await localOwners(join(dshHome(), 'sessions'))
       /* 执行下载时，即使 FETCH_HEAD 与 HEAD 相同，也重置影子仓工作树：
          提交相同不代表工作树干净（例如上传中断后可能留有本机改动）。
          对齐影子仓不代表覆盖或删除本机会话；后续仍检查同步设置与保护条件。 */
@@ -5040,6 +5180,10 @@ module.exports = {
             let cloudWsDirs = []
             try { cloudWsDirs = await fsP.readdir(source, { withFileTypes: true }) } catch {}
             const byWorkspace = {}
+            const localSessionOwners = await localOwners(localRoot)
+            const cloudSessionOwners = cloudOwners((await gitExec(eff.gitBinary, ['ls-tree', '-r', '--name-only', 'FETCH_HEAD', 'sessions/ws'], repoDir)).split(/\r?\n/).filter(Boolean))
+            const workspaceEntries = await loadWorkspaceMap()
+            const localDirByKey = new Map(workspaceEntries.map((m) => [m.folderKey, encodeWorkspaceDir(m.path)]))
             /* [9999.9.26] 9.25 的墓碑段已退役：纯机械镜像下删除传导 = 上传删云端多余
                （pruneCloudExtras）+ 下载删本机多余（pruneLocalOnlySessions），不需要
                「删除名单」。 */
@@ -5107,6 +5251,12 @@ module.exports = {
                header.cwd 探测 folder 作副本源，落地后整目录归并删除（阶段三）。 */
             const wsGroups = new Map()   // targetWsDir -> { targetWs, copies: Map<id, [...]> }
             const oldLineageDirs = []
+            const protectedLineageDirs = new Set()
+            const skipExcisedCopy = (sid, copy, reason) => {
+              skipped.push(src.to + ' -> SKIP ' + sid + ' (' + reason + ')')
+              reportExcisionSkip(ctx.logger, sid, reason)
+              protectedLineageDirs.add(copy.dirName)
+            }
             const localByFolderKey = new Map()
             for (const m of await loadWorkspaceMap()) localByFolderKey.set(m.folderKey, m)
             const expandedDirs = []
@@ -5209,14 +5359,36 @@ module.exports = {
             for (const grp of wsGroups.values()) {
               const targetWsDir = join(localRoot, grp.targetDirName)
               const targetWorkspacePath = grp.targetWs.path
-              let wrote = false
+              const writtenSessionDirs = []
               const cwsSessionIds = []
-              for (const [sid, copies] of grp.copies) {
+              for (const [sid, remoteCopies] of grp.copies) {
+                const conflict = downloadConflict(sid, localDirByKey.get(grp.targetDirName) || grp.targetDirName, localSessionOwners, cloudSessionOwners)
+                if (conflict) {
+                  const detail = `${grp.targetDirName}/${sid}: ${conflict}`
+                  skipped.push(detail)
+                  try { logger?.warn?.('[dsh-sync] 会话跨工作区保护跳过: ' + detail) } catch {}
+                  continue
+                }
                 const dstSession = join(targetWsDir, sid)
                 const localZst = join(dstSession, 'session.v4.jsonl.zstd') // [parts] 本机恒单文件
                 let localSt = null
                 try { localSt = await fsP.stat(localZst) } catch {}
-                if (copies.length === 1 && localSt && copies[0].size === localSt.size) {
+                let copies = remoteCopies
+                // 2026-11-30: exclude pre-excision copies before ranking. A clean
+                // alternate can still win, even when its older sibling has more seq.
+                const excisionGuard = await readGuard(dshHome(), sid)
+                if (excisionGuard) {
+                  copies = []
+                  for (const cp of remoteCopies) {
+                    const jsonl = cp.zstName === '::jsonl::'
+                    const load = () => jsonl ? fsP.readFile(join(cp.sessionDir, 'session.v4.jsonl')) : readSessionBuf(cp.sessionDir, cp.zstName)
+                    const reason = await checkCandidate(excisionGuard, load, jsonl ? 'jsonl' : 'zstd')
+                    if (reason) skipExcisedCopy(sid, cp, reason)
+                    else copies.push(cp)
+                  }
+                  if (!copies.length) continue
+                }
+                if (!excisionGuard && copies.length === 1 && localSt && copies[0].size === localSt.size) {
                   cwsSessionIds.push(sid)
                   if (!downloadedSessionIds.includes(sid)) downloadedSessionIds.push(sid)
                   if (!allDownloadedSessionIds.includes(sid)) allDownloadedSessionIds.push(sid)
@@ -5314,6 +5486,8 @@ module.exports = {
                     applied.push(src.to + ' -> SKIP ' + sid + ' (完整性门隔离：' + best.dirName + ')')
                     continue
                   }
+                  const excision = await sessionExcisionReason(localZst, () => cloudLines, 'jsonl')
+                  if (excision) { skipExcisedCopy(sid, best, excision); continue }
                   await fsP.rm(dstSession, { recursive: true, force: true }).catch(() => {})
                   await fsP.mkdir(dstSession, { recursive: true })
                   await fsP.writeFile(join(dstSession, 'session.v4.jsonl.zstd'), rebuiltJ)
@@ -5327,7 +5501,7 @@ module.exports = {
                       if (stNewJ) state.sessionsLaneBookDl[bookKeyD] = { cloudSize: best.size, liveSize: stNewJ.size, liveMtimeMs: stNewJ.mtimeMs, at: Date.now() }
                     } catch {}
                   }
-                  wrote = true
+                  writtenSessionDirs.push(dstSession)
                   cwsSessionIds.push(sid)
                   if (!downloadedSessionIds.includes(sid)) downloadedSessionIds.push(sid)
                   if (!allDownloadedSessionIds.includes(sid)) allDownloadedSessionIds.push(sid)
@@ -5374,18 +5548,21 @@ module.exports = {
                     continue
                   }
                 } catch {}
+                const excision = await sessionExcisionReason(localZst, () => candBuf, 'zstd')
+                if (excision) { skipExcisedCopy(sid, best, excision); continue }
                 await fsP.rm(dstSession, { recursive: true, force: true }).catch(() => {})
                 /* [parts] 云端可能是 part 链 → 本机落地恒为拼接后的单文件（原 copyTree 复制 parts 目录会带病） */
                 await fsP.mkdir(dstSession, { recursive: true })
                 await fsP.writeFile(join(dstSession, 'session.v4.jsonl.zstd'), candBuf)
                 try { await fsP.copyFile(join(best.sessionDir, 'session.lock'), join(dstSession, 'session.lock')) } catch {}
-                wrote = true
+                writtenSessionDirs.push(dstSession)
                 cwsSessionIds.push(sid)
                 if (!downloadedSessionIds.includes(sid)) downloadedSessionIds.push(sid)
                 if (!allDownloadedSessionIds.includes(sid)) allDownloadedSessionIds.push(sid)
               }
-              if (wrote) {
-                try { await fixCwd(targetWsDir, targetWorkspacePath) } catch {}
+              if (writtenSessionDirs.length) {
+                // 2026-11-30: do not rewrite a skipped session's header indirectly.
+                for (const dir of writtenSessionDirs) { try { await fixCwd(dir, targetWorkspacePath) } catch {} }
                 try {
                   const projDir = join(dshHome(), 'storages', 'session_projcache', 'sessions')
                   for (const sid of cwsSessionIds) {
@@ -5409,7 +5586,10 @@ module.exports = {
               try {
                 const pruneR = await pruneLocalOnlySessions(repoDir, wsGroups, { eff, logger: ctx.logger, ctx, state, force })
                 if (pruneR.guarded && pruneR.guarded.length > 0) {
-                  applied.push(src.to + ' -> prune 白名单守卫: 保留 ' + pruneR.guarded.length + ' 个本机独有/活跃会话')
+                  applied.push(src.to + ' -> prune 守卫: 保留 ' + pruneR.guarded.length + ' 个受保护的本机会话')
+                  for (const retained of pruneR.guarded.filter(entry => entry.endsWith('(删轮保护,保留)'))) {
+                    skipped.push(src.to + ' -> SKIP ' + retained)
+                  }
                 }
                 if (pruneR.pruned > 0) {
                   applied.push(src.to + ' -> 覆盖(下载): 删本机 ' + pruneR.pruned + ' 个云端已无会话: ' + pruneR.prunedIds.join(', '))
@@ -5430,11 +5610,13 @@ module.exports = {
             }
             /* [2026-11-02 阶段三] 旧 lineage 目录内容已按新者赢落地本机/并入 ws/
                canonical → 从影子仓移除，下次 push 云端即归一形态。 */
-            for (const od of oldLineageDirs) {
+            // 2026-11-30: local guard rejection does not authorize shadow removal.
+            const consolidatedLineageDirs = oldLineageDirs.filter(dir => !protectedLineageDirs.has(dir))
+            for (const od of consolidatedLineageDirs) {
               await fsP.rm(join(source, od), { recursive: true, force: true }).catch(() => {})
             }
-            if (oldLineageDirs.length > 0) {
-              try { ctx.logger?.info?.('dsh-sync: 旧 lineage 目录已归并移除: ' + oldLineageDirs.join(', ')) } catch {}
+            if (consolidatedLineageDirs.length > 0) {
+              try { ctx.logger?.info?.('dsh-sync: 旧 lineage 目录已归并移除: ' + consolidatedLineageDirs.join(', ')) } catch {}
             }
             /* [9999.9.26] 9.25 的「下载落地后基线并入」已随基线机制退役。 */
             try {
@@ -5578,7 +5760,7 @@ module.exports = {
       // 下载后归一化+去重：把外来（跨设备）会话的 cwd 改本机路径、搬进本机目录，
       // 同一会话无论哪台设备推的都落同一目录 → 覆盖生效、无重复（宿主不再报 duplicate）。
       try {
-        const dd = await normalizeDownloadedSessions(dshHome())
+        const dd = await normalizeDownloadedSessions(dshHome(), ctx.logger)
         if (dd.normalized > 0 || dd.deduped > 0) {
           applied.push(`session-normalize（归一化 ${dd.normalized} 个、去重 ${dd.deduped} 个跨设备会话）`)
           try { ctx.logger?.info?.(`dsh-sync: session-normalize normalized=${dd.normalized} deduped=${dd.deduped}`) } catch {}
@@ -5775,8 +5957,8 @@ module.exports = {
               syncSettings: eff.syncSettings, syncPlugins: eff.syncPlugins,
               syncMemory: eff.syncMemory, syncKnowledge: eff.syncKnowledge,
               sessionsParts: eff.sessionsParts !== false,   // [2026-11-04] 设置面板开关回填依据
-              sessionsDeleteSync: eff.sessionsDeleteSync !== false,   // [9999.9.26] 覆盖删除开关回填
-              rollbackGuard: eff.rollbackGuard !== false,             // [2026-11-29] 防回滚保护开关回填（持久值，非面板临时态）
+              sessionsDeleteSync: eff.sessionsDeleteSync !== false,   // 删除传导开关回填
+              rollbackGuard: eff.rollbackGuard !== false,             // 持久防回滚开关回填
               // [2026-11-11 UI 化] 体积自愈配置回填（设置面板）
               repoGcThresholdMB: eff.repoGcThresholdMB || 500,
               gcOrphanRatio: Number(eff.gcOrphanRatio) > 0 ? Number(eff.gcOrphanRatio) : 0.5,
@@ -5815,6 +5997,7 @@ module.exports = {
             if (release === null) { sendJson(res, 400, { error: '另一个同步进程正在运行' }); return }
             try {
               activeDirections.add('upload')
+              assertUniqueCloudOwners(await localOwners(join(dshHome(), 'sessions')))
               const r = await runUpload(eff)
               sendJson(res, 200, r)
             } catch (e) { sendJson(res, 400, { error: String(e && e.message || e) }) }
@@ -6269,7 +6452,7 @@ module.exports = {
             }
             // 反向写回 live（快照里有哪些组就恢复哪些）
             const spec = snapshotMirrorSpec(eff, defaultRoots(), state.instanceId, name)
-            const restored = []
+            const restored = [], excisionSkips = []
             for (const group of spec) {
               for (const src of group.sources) {
                 const snapPath = join(syncDir, src.to)   // src.to 已含 snapshots/<名字>/ 前缀，快照根就是 syncDir
@@ -6279,7 +6462,16 @@ module.exports = {
                   await fsP.mkdir(join(src.from, '..'), { recursive: true })
                   await fsP.copyFile(snapPath, src.from)
                 } else {
-                  await copyTree(snapPath, src.from, { includeFiles: src.includeFiles, excludeDirs: src.excludeDirs, excludeNames: src.excludeNames, followSymlinks: src.followSymlinks })
+                  // 2026-11-30: both local and fetched snapshots may predate an excision.
+                  const beforeCopy = group.name === 'sessions' ? async (from, to) => {
+                    const reason = await sessionExcisionFileReason(to, () => fsP.readFile(from), () => readSessionBuf(dirname(from), '::parts::'))
+                    if (!reason) return true
+                    const id = sessionIdForPayload(to)
+                    excisionSkips.push({ id, reason })
+                    reportExcisionSkip(ctx.logger, id, reason)
+                    return false
+                  } : undefined
+                  await copyTree(snapPath, src.from, { includeFiles: src.includeFiles, excludeDirs: src.excludeDirs, excludeNames: src.excludeNames, followSymlinks: src.followSymlinks, beforeCopy })
                 }
                 if (!restored.includes(group.name)) restored.push(group.name)
               }
@@ -6296,7 +6488,7 @@ module.exports = {
               catch (e) { ctx.logger.warn(`dsh-sync: post-restore upload: ${e && e.message}`) }
               finally { activeDirections.delete('upload'); releaseRestore() }
             }
-            sendJson(res, 200, { restored: restored, safetySnapshot: safetyName })
+            sendJson(res, 200, { restored, safetySnapshot: safetyName, ...(excisionSkips.length ? { excisionSkips } : {}) })
             return
           }
 

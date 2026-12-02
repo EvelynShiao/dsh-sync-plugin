@@ -10,6 +10,12 @@
 - insert:
     - id: dsh-sync
       name: '@weibaohui/dsh-sync'
+      config:
+        sync:
+          autoSync: false
+          syncOnStartup: false
+          syncMemory: false
+          syncKnowledge: false
 
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
