@@ -1349,6 +1349,11 @@ function workshopKeyOfDsh(pathValue) {
   if (homeLower && lower.startsWith(homeLower + '/')) return '~/.dsh/' + norm.slice(home.length + 1)
   const matched = norm.match(/^(?:.*?)\/\.dsh((?:\/.*)?)$/)
   if (matched) return '~/.dsh' + matched[1]
+  /* 用户家目录（PC: C:\Users\<名>、Linux: /home/<名>、/root）→ ~/Desktop/... 相对键。
+     本机与对端机器的家目录都折（2026-12-03 用户拍板：一律用相对路径，不留绝对键）；
+     折不出相对形态的（其他盘符等极少数）保持原样。 */
+  const m2 = norm.match(/^(?:.*?)\/(?:Users\/[^/]+|home\/[^/]+|root)((?:\/.*)?)$/)
+  if (m2) return '~' + (m2[1] || '')
   return norm
 }
 /** 写库前把键统一归一化；同键先到先得（与 session-kit normalizePromptWorkshop 一致）。 */
