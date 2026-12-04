@@ -1334,6 +1334,64 @@ const ORDER_FILE = 'workspace-order.json'
 const memorySqlitePath = (home) => join(home, 'profiles', 'web', '.dsh-session-kit', 'memory.sqlite')
 const titleFromPath = (p) => String(p ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || null
 
+/* 绑定键归一化（2026-12-02，与 session-kit 侧 workshopKeyOf 同一规则）：
+   任意机器的 DSH 家目录（PC: C:\...\DeepSeekHarness\.dsh、手机: /root/.dsh、~/.dsh）
+   折叠成 ~/.dsh/<相对段>。两台机写进 memory.sqlite 的键逐字节一致后，
+   memory 组整库覆盖才不会互相冲掉工作区绑定。不在任何 .dsh 家目录下的路径退回原样。 */
+const dshHomeNorm = () => String(dshHome() ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+function workshopKeyOfDsh(pathValue) {
+  if (typeof pathValue !== 'string' || pathValue.length === 0) return ''
+  const norm = pathValue.replace(/\\/g, '/').replace(/\/+$/, '')
+  const home = dshHomeNorm()
+  const lower = norm.toLowerCase()
+  const homeLower = home.toLowerCase()
+  if (homeLower && lower === homeLower) return '~/.dsh'
+  if (homeLower && lower.startsWith(homeLower + '/')) return '~/.dsh/' + norm.slice(home.length + 1)
+  const matched = norm.match(/^(?:.*?)\/\.dsh((?:\/.*)?)$/)
+  if (matched) return '~/.dsh' + matched[1]
+  /* 用户家目录（PC: C:\Users\<名>、Linux: /home/<名>、/root）→ ~/Desktop/... 相对键。
+     本机与对端机器的家目录都折（2026-12-03 用户拍板：一律用相对路径，不留绝对键）；
+     折不出相对形态的（其他盘符等极少数）保持原样。 */
+  const m2 = norm.match(/^(?:.*?)\/(?:Users\/[^/]+|home\/[^/]+|root)((?:\/.*)?)$/)
+  if (m2) return '~' + (m2[1] || '')
+  return norm
+}
+/** 写库前把键统一归一化；同键先到先得（与 session-kit normalizePromptWorkshop 一致）。 */
+function normalizeWorkshopKeys(wp) {
+  const out = {}
+  for (const [k, v] of Object.entries(wp ?? {})) {
+    const nk = workshopKeyOfDsh(k)
+    if (!nk || Object.prototype.hasOwnProperty.call(out, nk)) continue
+    out[nk] = v
+  }
+  return out
+}
+/* memory.sqlite 写入包装：busy_timeout + 对 locked/busy 退避重试。
+   教训（2026-11-30/12-01 日志三连）：下载收尾紧跟 sqlite 全量重建，宿主还握着连接，
+   裸写直接 'database is locked'，且失败只进日志、下载照报成功 → 绑定静默丢失。 */
+async function withMemoryDbWrite(home, label, fn) {
+  const fsx = require('node:fs')
+  const { DatabaseSync } = require('node:sqlite')
+  const logp = join(dshHome(), 'logs', 'dsh-sync-init.log')
+  const logLine = (msg) => { try { fsx.appendFileSync(logp, `${new Date().toISOString()} ${msg}\n`) } catch {} }
+  let lastErr = null
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    let db = null
+    try {
+      db = new DatabaseSync(memorySqlitePath(home))
+      try { db.exec('PRAGMA busy_timeout = 8000') } catch {}
+      return await fn(db)
+    } catch (e) {
+      lastErr = e
+      const msg = String((e && e.message) || e)
+      logLine(`${label} 写库第${attempt}/4次失败: ${msg}`)
+      if (!/locked|busy/i.test(msg)) break
+      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt))
+    } finally { try { db?.close() } catch {} }
+  }
+  throw lastErr
+}
+
 /* memory.sqlite 健康探测（2026-10-17 新增）。
    为什么需要它：提示词绑定的真相在这个 SQLite 里，而它是**二进制单文件**，
    宿主被杀/断电/写一半就可能截断（实测：文件头声明 662 页、实际只有 597 页，
@@ -1360,6 +1418,7 @@ async function readPromptBindings(home, titleToPath) {
   try {
     const { DatabaseSync } = require('node:sqlite')
     const db = new DatabaseSync(memorySqlitePath(home), { readOnly: true })
+    try { db.exec('PRAGMA busy_timeout = 5000') } catch {}
     let row = null
     try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } finally { db.close() }
     if (!row?.value) return null
@@ -1392,6 +1451,7 @@ async function readPromptWorkshopState(home) {
   try {
     const { DatabaseSync } = require('node:sqlite')
     const db = new DatabaseSync(memorySqlitePath(home), { readOnly: true })
+    try { db.exec('PRAGMA busy_timeout = 5000') } catch {}
     let row = null
     try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } finally { db.close() }
     if (!row?.value) return null
@@ -1405,9 +1465,7 @@ async function applyPromptBindings(home, bindings, titleToPath) {
   if (!bindings || typeof bindings !== 'object') return { ok: true, changed: 0 }
   let changed = 0
   try {
-    const { DatabaseSync } = require('node:sqlite')
-    const db = new DatabaseSync(memorySqlitePath(home))
-    try {
+    await withMemoryDbWrite(home, 'applyPromptBindings', (db) => {
       let row = null
       try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } catch {}
       const j = row?.value ? JSON.parse(row.value) : {}
@@ -1415,15 +1473,16 @@ async function applyPromptBindings(home, bindings, titleToPath) {
       for (const [title, preset] of Object.entries(bindings)) {
         const localPath = titleToPath.get(title)
         if (!localPath || typeof preset !== 'string') continue
-        if (wp[localPath] !== preset) { wp[localPath] = preset; changed++ }
+        const key = workshopKeyOfDsh(localPath)
+        if (wp[key] !== preset) { wp[key] = preset; changed++ }
       }
       if (changed > 0) {
-        j.workspacePresets = wp
+        j.workspacePresets = normalizeWorkshopKeys(wp)
         db.prepare("INSERT INTO memory_settings (key, value, updated_at) VALUES ('promptWorkshop', ?, ?) " +
           "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
           .run(JSON.stringify(j), Date.now())
       }
-    } finally { db.close() }
+    })
   } catch (e) {
     /* 原实现是裸 catch 返回 {ok:false} —— 上层只看 ok 不看原因，库坏了就是
        「同步显示成功但绑定没写进去」，永远查不到。这里补日志（2026-10-17）。 */
@@ -1445,18 +1504,16 @@ async function applyPromptBindings(home, bindings, titleToPath) {
 async function applyPromptWorkshopState(home, state2, titleToPath) {
   if (!state2 || typeof state2 !== 'object' || !Array.isArray(state2.versions)) return { ok: true, changed: 0 }
   try {
-    const { DatabaseSync } = require('node:sqlite')
-    const db = new DatabaseSync(memorySqlitePath(home))
-    try {
+    return await withMemoryDbWrite(home, 'applyPromptWorkshopState', (db) => {
       let row = null
       try { row = db.prepare("SELECT value FROM memory_settings WHERE key = 'promptWorkshop'").get() } catch {}
       const j = row?.value ? JSON.parse(row.value) : {}
       const wp = {}
       for (const [title, preset] of Object.entries(state2.bindings ?? {})) {
         const localPath = titleToPath.get(title)
-        if (localPath && typeof preset === 'string') wp[localPath] = preset
+        if (localPath && typeof preset === 'string') wp[workshopKeyOfDsh(localPath)] = preset
       }
-      const next = { ...j, versions: state2.versions, workspacePresets: wp, autoApply: state2.autoApply === true }
+      const next = { ...j, versions: state2.versions, workspacePresets: normalizeWorkshopKeys(wp), autoApply: state2.autoApply === true }
       const nextStr = JSON.stringify(next)
       const curStr = row?.value ?? ''
       if (nextStr === curStr) return { ok: true, changed: 0 }
@@ -1469,7 +1526,7 @@ async function applyPromptWorkshopState(home, state2, titleToPath) {
           `${new Date().toISOString()} applyPromptWorkshopState: versions=${state2.versions.length} bindings=${Object.keys(wp).length}（重启 DSH 后 session-kit 重生成 preset 文件）\n`)
       } catch {}
       return { ok: true, changed: 1 }
-    } finally { db.close() }
+    })
   } catch (e) {
     try {
       const fsx = require('node:fs')
@@ -1802,11 +1859,13 @@ async function applyWorkspaceOrder(order, ctx) {
     for (const w of Object.values(table)) if (w?.title && w.path) titleToPath2.set(w.title, w.path)
     const wr = await applyPromptWorkshopState(dshHome(), order.promptWorkshop, titleToPath2)
     if (wr?.ok) bindingsChanged = wr.changed || 0
+    else ctx?.logger?.warn?.('[dsh-sync] 提示词工坊状态应用失败（重试后仍失败，绑定保持库内现状）: ' + (wr?.error || 'unknown'))
   } else if (order.promptBindings && typeof order.promptBindings === 'object') {
     const titleToPath = new Map()
     for (const w of Object.values(table)) if (w?.title && w.path) titleToPath.set(w.title, w.path)
     const br = await applyPromptBindings(dshHome(), order.promptBindings, titleToPath)
     if (br?.ok) bindingsChanged = br.changed || 0
+    else ctx?.logger?.warn?.('[dsh-sync] 提示词绑定应用失败（重试后仍失败）: ' + (br?.error || 'unknown'))
   }
   // 手动排序桥接回写：云端顺序落成本机文件，session-kit 客户端按「savedAt 新者胜」种进浏览器。
   // savedAt=下载时刻（比两台设备各自的上次推送都新）→ 对端浏览器下次加载必然采纳。
@@ -2246,7 +2305,23 @@ async function forceRebuildCloudRepo(eff, repoDir, state, logger, reason) {
     const create = await platformRequest(eff.token, parsed.platform, 'POST', '/user/repos', { name: parsed.repo, private: true, description: 'dsh-sync repo (rebuilt after size limit)' }, { apiBase: parsed.apiBase })
     if (!create.ok) return { ok: false, mode: null, detail: `重建仓库失败 HTTP ${create.status}: ${String((create.json && create.json.message) || create.text || '').slice(0, 120)}` }
     const remote = authedUrl(eff.repoUrl, eff.token)
-    await gitExec(eff.gitBinary, ['push', remote, `HEAD:${eff.branch}`], repoDir)
+    /* [fix 2026-12-05] 删仓重建后的远端是全新空仓，而影子仓是 fetch --depth 1 的浅克隆：
+       直接 push HEAD 会被服务端拒 "shallow update not allowed"，云端留下空仓、此后每次
+       上传都失败（2026-12-05 事故：仓库被重建删空后连点三次上传全失败，用户侧表现为
+       「上传不了」）。修法=浅仓库时先把当前完整树折成自包含根提交（无父）再推，推成功
+       后本地 HEAD 一并切到该根——历史是派生物，工作树内容零变化，此后普通上传不再受限。 */
+    const shallowFile = join(repoDir, '.git', 'shallow')
+    const isShallow = await fsP.access(shallowFile).then(() => true).catch(() => false)
+    if (isShallow) {
+      const rootSha = String(await gitExec(eff.gitBinary, ['-c', 'user.name=dsh-sync', '-c', 'user.email=dsh-sync@local',
+        'commit-tree', 'HEAD^{tree}', '-m', `rebuild baseline (self-contained root) ${new Date().toISOString()}`], repoDir)).trim()
+      if (!/^[0-9a-f]{40}$/.test(rootSha)) throw new Error('自包含根提交构造失败: ' + rootSha.slice(0, 160))
+      await gitExec(eff.gitBinary, ['push', remote, `${rootSha}:${eff.branch}`], repoDir)
+      await gitExec(eff.gitBinary, ['reset', '--hard', rootSha], repoDir)
+      warn('浅克隆已折为自包含根 ' + rootSha.slice(0, 8) + '，基线重推完成')
+    } else {
+      await gitExec(eff.gitBinary, ['push', remote, `HEAD:${eff.branch}`], repoDir)
+    }
     /* [2026-11-16 9999.9.42] 重建=新基线，「距上次重建上传轮数」清零
        （compact 模式不算重建不清零；落盘由调用方 saveState：手动按钮 handler /
        runUpload 的计数递增段各有一次）。 */
