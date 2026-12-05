@@ -1709,7 +1709,10 @@ async function readWorkspaceOrder() {
   try {
     const mo = JSON.parse(await fsP.readFile(join(dshHome(), 'manual-order.json'), 'utf8'))
     const raw = mo && typeof mo === 'object' && mo.value !== undefined ? mo.value : mo
-    if (raw && typeof raw === 'object' && raw.orderBy === 'manual' && raw.sessionOrderByAccount) {
+    /* 2026-12-05：orderBy='updated' 也导出。宿主侧栏默认就是按更新时间排，
+       若只在 manual 时导出，对端永远不知道这台机器的显示模式，面板/落地会拿一份
+       过期的手动顺序冒充「对端顺序」——用户实测两边排序对不上的一类来源。 */
+    if (raw && typeof raw === 'object' && (raw.orderBy === 'manual' || raw.orderBy === 'updated') && raw.sessionOrderByAccount) {
       const id2t = new Map()
       for (const id of (doc?.global?.workspaceIds ?? [])) { const t = table?.[id]?.title; if (t) id2t.set(id, t) }
       const translated = {}
@@ -1869,13 +1872,24 @@ async function applyWorkspaceOrder(order, ctx) {
   }
   // 手动排序桥接回写：云端顺序落成本机文件，session-kit 客户端按「savedAt 新者胜」种进浏览器。
   // savedAt=下载时刻（比两台设备各自的上次推送都新）→ 对端浏览器下次加载必然采纳。
-  if (order.manualOrder && typeof order.manualOrder === 'object' && order.manualOrder.orderBy === 'manual') {
+  if (order.manualOrder && typeof order.manualOrder === 'object' && (order.manualOrder.orderBy === 'manual' || order.manualOrder.orderBy === 'updated')) {
     try {
       const t2id = new Map()
       for (const [id, w] of Object.entries(table ?? {})) if (w?.title) t2id.set(w.title, id)
       const sess2 = {}
       for (const [k, arr] of Object.entries(order.manualOrder.sessionOrderByAccount ?? {})) sess2[t2id.get(k) ?? k] = arr
-      const value = { ...order.manualOrder, sessionOrderByAccount: sess2 }
+      let value = { ...order.manualOrder, sessionOrderByAccount: sess2 }
+      /* updated 模式常带空 sessionOrderByAccount（宿主切模式会清空）——照单全收会抹掉
+         本机已有的分组手动顺序，跨设备链路就此断掉。这种情况保留本机顺序、只更新模式。 */
+      if (value.orderBy === 'updated' && Object.keys(sess2).length === 0) {
+        try {
+          const prev = JSON.parse(await fsP.readFile(join(dshHome(), 'manual-order.json'), 'utf8'))
+          const pv = prev && typeof prev === 'object' && prev.value !== undefined ? prev.value : prev
+          if (pv && typeof pv.sessionOrderByAccount === 'object' && pv.sessionOrderByAccount !== null) {
+            value = { ...value, sessionOrderByAccount: pv.sessionOrderByAccount }
+          }
+        } catch { /* 没有旧文件 → 保持空 */ }
+      }
       await atomicWriteFile(join(dshHome(), 'manual-order.json'), JSON.stringify({ savedAt: Date.now(), value }))
     } catch {}
   }
